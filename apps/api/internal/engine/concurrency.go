@@ -88,9 +88,22 @@ type RunGuard func(ctx context.Context, project string, def *workflow.Definition
 // providers' organization policies. Set once, when the server is built.
 func (e *Engine) SetRunGuard(g RunGuard) { e.runGuard = g }
 
+// ErrRunRefused marks a refusal by the run guard: the request was understood
+// and is not allowed (an API answers 403), not a failure of the server.
+var ErrRunRefused = errors.New("refused")
+
+type runRefused struct{ err error }
+
+func (r runRefused) Error() string        { return r.err.Error() }
+func (r runRefused) Is(target error) bool { return target == ErrRunRefused }
+func (r runRefused) Unwrap() error        { return r.err }
+
 func (e *Engine) checkRunGuard(ctx context.Context, project string, def *workflow.Definition) error {
 	if e.runGuard == nil || def == nil {
 		return nil
 	}
-	return e.runGuard(ctx, project, def)
+	if err := e.runGuard(ctx, project, def); err != nil {
+		return runRefused{err}
+	}
+	return nil
 }

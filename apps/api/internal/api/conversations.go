@@ -25,7 +25,17 @@ func (s *Server) conversationRoutes(r interface {
 
 func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	all, err := s.eng.Conversations(r.Context(), limit)
+	if limit <= 0 {
+		limit = 100
+	}
+	// The tenant filter comes BEFORE the limit (#189): a caller confined to
+	// a tenant reads a wide page and keeps the first `limit` of its own, so
+	// another tenant's busy chats cannot crowd its own off the list.
+	fetch := limit
+	if _, confined := s.callerTenant(r); confined {
+		fetch = 5000
+	}
+	all, err := s.eng.Conversations(r.Context(), fetch)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
@@ -33,7 +43,7 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 	// The conversations of the caller's tenant's workflows (#189).
 	list := []model.Conversation{}
 	for _, c := range all {
-		if s.tenantVisible(r, s.conversationProject(c)) {
+		if len(list) < limit && s.tenantVisible(r, s.conversationProject(c)) {
 			list = append(list, c)
 		}
 	}
