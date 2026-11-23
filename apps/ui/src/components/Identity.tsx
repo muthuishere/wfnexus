@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react'
-import { api, onUnauthenticated, type SignInStart, type WhoAmI } from '../api'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { api, onUnauthenticated, type LoginProvider, type SignInStart, type WhoAmI } from '../api'
 
 // WHO the browser is talking to the server as — and, when it is nobody, how to
 // fix that. Off loopback the card offers a username and password (ADR 0025);
@@ -9,7 +9,13 @@ import { api, onUnauthenticated, type SignInStart, type WhoAmI } from '../api'
 //   - `wfx ui` in a signed-in terminal opens a one-time link that signs this
 //     browser in directly (what a person on the server's own machine uses);
 //   - this card starts a device grant and shows its code; the person runs
-//     `wfx login --approve <code>` and the card's poll gets the cookie.
+//     `wfx login --approve <code>` and the card's poll gets the cookie;
+//   - a configured identity provider is a "Sign in with <name>" button.
+//
+// A SaaS-only server (auth.passwordSignIn: breakglass) does not list the
+// password provider. The card then offers the identity provider's button and
+// nothing else; the password form and the terminal ways in are shown only at
+// the unlinked break-glass address, any page with ?breakglass=1 (/login?breakglass=1).
 //
 // Three states, and the first one is the point:
 //   loopback, not authenticated → render NOTHING. On the solo install auth is
@@ -76,7 +82,61 @@ function Command({ text }: { text: string }) {
   )
 }
 
+/** Where a provider's button sends the browser; the server takes it from there. */
+const oauthStart = (name: string) => `/api/auth/oauth/${encodeURIComponent(name)}/start`
+
+/** The unlinked break-glass address: ?breakglass=1 on any page. */
+function breakglassRequested(): boolean {
+  return new URLSearchParams(location.search).get('breakglass') === '1'
+}
+
 function SignInCard({ locked }: { locked: string }) {
+  // undefined until the server answers, so a SaaS-only page never flashes the
+  // form. A server that cannot list them is treated as offering the password
+  // form, as before providers existed: the server decides who may use it.
+  const [providers, setProviders] = useState<LoginProvider[] | undefined>(undefined)
+  useEffect(() => {
+    api.loginProviders().then(setProviders, () => setProviders([{ name: 'password', type: 'password', kind: 'password' }]))
+  }, [])
+  if (!providers) return <SignInFrame><h2>Sign in</h2></SignInFrame>
+  const redirects = providers.filter(p => p.kind === 'redirect')
+  const saasOnly = !providers.some(p => p.name === 'password')
+  const full = !saasOnly || breakglassRequested()
+  return (
+    <SignInFrame>
+      <h2>Sign in</h2>
+      {redirects.length ? (
+        <div style={{ display: 'grid', gap: 8, margin: '8px 0 4px' }}>
+          {redirects.map(p => (
+            <button key={p.name} type="button" onClick={() => location.assign(oauthStart(p.name))}>
+              Sign in with {p.name}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {full ? <><PasswordForm /><TerminalSignIn locked={locked} /></> : null}
+      {!full && locked ? <div className="muted" style={{ fontSize: 'var(--fs-2xs)', marginTop: 12 }}>{locked}</div> : null}
+    </SignInFrame>
+  )
+}
+
+function SignInFrame({ children }: { children: ReactNode }) {
+  return (
+    <div
+      role="alert"
+      style={{
+        position: 'fixed', inset: 0, zIndex: 100, display: 'flex',
+        alignItems: 'center', justifyContent: 'center', padding: 16,
+        background: 'rgba(20, 32, 58, .45)',
+      }}
+    >
+      <div className="card" style={{ maxWidth: 480, width: '100%' }}>{children}</div>
+    </div>
+  )
+}
+
+/** The terminal ways in: `wfx ui`, and this browser's own device grant. */
+function TerminalSignIn({ locked }: { locked: string }) {
   const [grant, setGrant] = useState<SignInStart | null>(null)
   const [state, setState] = useState('')
 
@@ -112,18 +172,7 @@ function SignInCard({ locked }: { locked: string }) {
 
   const origin = location.origin
   return (
-    <div
-      role="alert"
-      style={{
-        position: 'fixed', inset: 0, zIndex: 100, display: 'flex',
-        alignItems: 'center', justifyContent: 'center', padding: 16,
-        background: 'rgba(20, 32, 58, .45)',
-      }}
-    >
-      <div className="card" style={{ maxWidth: 480, width: '100%' }}>
-        <h2>Sign in</h2>
-        <PasswordForm />
-
+      <>
         <h3 style={{ marginTop: 18 }}>Or sign in from your terminal</h3>
         <p className="muted" style={{ marginBottom: 10 }}>
           A terminal that is already signed in can let this browser in without a password.
@@ -154,8 +203,7 @@ function SignInCard({ locked }: { locked: string }) {
           </span>
           {locked && !grant ? <span className="muted" style={{ fontSize: 'var(--fs-2xs)' }}>{locked}</span> : null}
         </div>
-      </div>
-    </div>
+      </>
   )
 }
 

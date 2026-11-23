@@ -251,6 +251,10 @@ export type WhoAmI = {
   mustChange?: boolean
 }
 
+/** One way to sign in (GET /api/auth/providers). `redirect` is an identity
+ *  provider the browser is sent to; `password` a form. */
+export type LoginProvider = { name: string; type: string; kind: 'password' | 'redirect' | string }
+
 /** A person (GET /api/users). The password hash never leaves the server;
  *  only whether one is set. */
 export type User = {
@@ -403,6 +407,10 @@ export const api = {
     if (res.ok) return 'signed_in'
     return (await res.json().catch(() => ({}))).error || 'error'
   },
+  /** The sign-in page's ways in (GET /api/auth/providers). A SaaS-only server
+   *  (auth.passwordSignIn: breakglass) leaves out `password` and lists only
+   *  the identity provider(s). */
+  loginProviders: () => j<LoginProvider[]>(fetch('/api/auth/providers')),
   /** Revoke this browser's token and clear its cookie. */
   signOut: () => j(fetch('/api/tokens/self', { method: 'DELETE' })),
   /** Username and password (ADR 0025). Answered with the same session cookie
