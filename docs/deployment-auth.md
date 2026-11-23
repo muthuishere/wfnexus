@@ -55,3 +55,74 @@ human approves at `<host>/device`. Credentials live in
 `~/.config/wfx/contexts.json`, mode `0600`; a group- or world-readable one is
 refused, not warned about. `wfx logout` revokes at the host and removes the
 local entry — and removes it even when the host is unreachable.
+
+## SaaS-only sign-in: `auth.passwordSignIn: breakglass`
+
+The hosted install signs people in through our SaaS identity provider only,
+the same rule as our other products. One setting does it:
+
+```yaml
+auth:
+  passwordSignIn: breakglass   # or WFX_PASSWORD_SIGNIN=breakglass; default: visible
+  providers:
+    - name: deemwar            # the SaaS OIDC provider, orgClaim/roleClaim/roleMap (ADR 0035)
+      type: oidc
+      ...
+```
+
+`visible` (the default) is the behaviour every install had before: the
+password form is offered beside any provider. Any other value refuses to
+start, so a typo never silently means `visible`.
+
+Under `breakglass`:
+
+| what | behaviour |
+|---|---|
+| `GET /api/auth/providers` | lists the redirect providers (oidc, google, github) only. No `password`, and no password-checking provider (ldap, mock-ldap). |
+| the sign-in page | one "Sign in with &lt;provider&gt;" button per provider; no username/password form and no terminal sign-in. |
+| `POST /api/auth/password` | still answers, but signs in a **superadmin only**. Any other local account, and any ldap / mock-ldap sign-in, gets exactly the bad-credentials answer (same status, same body) and makes no account. |
+| `POST /api/users` (Users page, `wfx user add`) | 403: "users come from the identity provider". |
+| `POST /api/users/{name}/password` | 403 for anyone but a superadmin: only a superadmin may hold a password. |
+| `wfx login` (device grant) | unchanged: approved from a browser signed in through the provider, or by the break-glass superadmin. |
+
+What can still create an account: a sign-in through a configured provider,
+and the first boot (`identity_boot.go`; and on a loopback install, which this
+is not, the first device approval). There is no self-signup route; the test
+`TestSaaSOnlyTheAccountCreatorsAreKnown` fails if a new place that creates a
+user appears, and `TestSaaSOnlyNoRouteCreatesAnAccount` calls every write
+route of the real router and checks that none makes one.
+
+The server logs one line at start saying how many providers people sign in
+through, and a WARNING if `breakglass` is set with no provider enabled (then
+only the superadmin can get in, by password).
+
+### Day-to-day administration comes from SaaS
+
+People, their organization and their role (org-admin or member) come from the
+identity provider on every sign-in (ADR 0035): add, remove or change a person
+in SaaS (`dsaas`), not here. There are no local users to manage. Server-wide
+roles for a provider-made account (`wfx member add`, `wfx user role NAME
+superadmin`) are still granted here, by the superadmin.
+
+### Break-glass: when SaaS sign-in is down
+
+The first-boot account `admin` is the install's superadmin and the only
+account with a password. Its password is kept in sec as
+`wfnexus-hosted@production:WFNEXUS_ADMIN_PASSWORD`; the server never reads that
+variable, it is where the operator keeps the value. Only the operators with
+access to that sec project have it.
+
+- **Browser:** open `https://<host>/login?breakglass=1`. The page is not linked
+  from anywhere; it shows the password form (and the terminal sign-in) beside
+  the provider button. Sign in as `admin`.
+- **CLI:** the password goes in through the environment, never an argument:
+
+  ```sh
+  sec run wfnexus-hosted@production:WFNEXUS_ADMIN_PASSWORD=WFX_PASSWORD -- \
+    wfx login --url https://<host> --user admin
+  ```
+
+After using it: fix what was broken, sign out (`wfx logout`), and rotate the
+password (`wfx user passwd`, then store the new value under the same sec name)
+if it was used anywhere but an operator's own machine. Each sign-in is in the
+request log.
