@@ -72,6 +72,10 @@ type userBody struct {
 // createUser mints the new subject's first credential and returns it ONCE.
 // There is no route that reads it back: only the hash is stored.
 func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
+	if s.breakglass() {
+		writeErr(w, http.StatusForbidden, errUsersFromIdP)
+		return
+	}
 	var b userBody
 	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
 		writeErr(w, 400, err)

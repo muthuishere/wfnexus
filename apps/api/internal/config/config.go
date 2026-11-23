@@ -317,6 +317,13 @@ func LoadWithFile(path string) (Config, error) {
 	if strings.EqualFold(strings.TrimSpace(env("WFX_TEMPLATES", f.Templates)), "off") {
 		cfg.TemplatesOff, cfg.TemplatesDir = true, ""
 	}
+	if m, err := normalizePasswordSignIn(env("WFX_PASSWORD_SIGNIN", f.Auth.PasswordSignIn)); err != nil {
+		if merr == nil {
+			merr = err
+		}
+	} else {
+		cfg.Auth.PasswordSignIn = m
+	}
 	if tp, err := ParseTrustedProxies(splitList(env("WFX_TRUSTED_PROXIES", join(f.TrustedProxies)))); err != nil {
 		if merr == nil {
 			merr = err
