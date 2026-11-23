@@ -43,14 +43,8 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 // tenants, whoever could before still can.
 func (s *Server) prometheus(w http.ResponseWriter, r *http.Request) {
 	if !s.isSuper(r) {
-		ts, err := s.store.ListTenants(r.Context())
-		for _, t := range ts {
-			if t.ID != store.DefaultTenant {
-				err = errors.New("forbidden: server-wide metrics are the operator's on an install with organizations")
-			}
-		}
-		if err != nil {
-			writeErr(w, http.StatusForbidden, err)
+		if s.installHasTenants(r.Context()) {
+			writeErr(w, http.StatusForbidden, errors.New("forbidden: server-wide metrics are the operator's on an install with organizations"))
 			return
 		}
 	}

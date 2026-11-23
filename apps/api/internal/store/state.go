@@ -129,3 +129,22 @@ func (s *Store) ListState(ctx context.Context, scope, scopeName string) ([]State
 	}
 	return out, rows.Err()
 }
+
+// DeleteStateNamespace removes every key of one namespace (scope, name): a
+// workflow's or a project's state when the workflow or the project goes.
+func (s *Store) DeleteStateNamespace(ctx context.Context, scope, scopeName string) error {
+	_, err := s.exec(ctx, `DELETE FROM state_vars WHERE scope=$1 AND scope_name=$2`, scope, scopeName)
+	return err
+}
+
+// DeleteStateByPrefix removes every namespace of a scope whose name starts
+// with prefix, matched exactly as ListStateByPrefix matches it. An empty
+// prefix removes nothing: it would be the whole scope.
+func (s *Store) DeleteStateByPrefix(ctx context.Context, scope, prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	_, err := s.exec(ctx, `DELETE FROM state_vars WHERE scope=$1 AND substr(scope_name, 1, $3) = $2`,
+		scope, prefix, utf8.RuneCountInString(prefix))
+	return err
+}

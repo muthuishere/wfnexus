@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -149,7 +150,15 @@ func (s *Server) bindTenantProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errors.New("project is required"))
 		return
 	}
-	if err := s.store.BindProject(r.Context(), t, b.Project); err != nil {
+	err := s.store.BindProject(r.Context(), t, b.Project)
+	if err == nil {
+		// The project's workflows keep their state under their qualified
+		// names from now on (#189).
+		if rerr := s.eng.RekeyBoundState(r.Context(), b.Project); rerr != nil {
+			log.Printf("tenants: moving the state of %s to its bound keys: %v", b.Project, rerr)
+		}
+	}
+	if err != nil {
 		if errors.Is(err, store.ErrProjectBound) {
 			writeErr(w, 409, err)
 			return

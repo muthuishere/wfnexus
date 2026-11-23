@@ -136,6 +136,17 @@ func New(eng *engine.Engine, st *store.Store, bl blob.Store, addr, uiDir string,
 	buildProviders(s)
 	// Every execution asks the tenant's organization policy first (#189).
 	eng.SetRunGuard(s.tenantRunGuard)
+	// State a bound project's workflows kept under bare names from before
+	// the binding (or before #189) moves to their qualified names.
+	if st != nil {
+		if bound, err := st.ProjectTenants(context.Background()); err == nil {
+			for p := range bound {
+				if err := eng.RekeyBoundState(context.Background(), p); err != nil {
+					log.Printf("state: moving the state of %s to its bound keys: %v", p, err)
+				}
+			}
+		}
+	}
 	s.events = newEventLoop()
 	if st != nil {
 		eng.OnRunStatus(s.recordRunEvent)
@@ -710,6 +721,9 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	if !s.noOrgSeparator(w, r, body.Name) {
+		return
+	}
 	// A person in an organization starts an empty project, bound to the
 	// tenant and stored under the tenant's namespace (#189). A repository —
 	// a URL to clone or a folder on this server — is the operator's to add.
@@ -936,6 +950,9 @@ func (s *Server) saveWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	if def.Name != name {
 		writeErr(w, 400, fmt.Errorf("definition name %q does not match the url %q", def.Name, name))
+		return
+	}
+	if !s.noOrgSeparator(w, r, def.Name) {
 		return
 	}
 	if err := s.orgGuardSave(r, def); err != nil {
