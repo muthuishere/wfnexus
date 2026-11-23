@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -130,6 +131,8 @@ type orgFixture struct {
 	root    *orgUser // superadmin, no tenant
 
 	runA, runG    string   // the first run of each tenant
+	runW          string   // a globex run WAITING on an approval
+	artG          string   // a real artifact of runG
 	runsG         []string // every globex run
 	propA, propG  string
 	digA, digG    string
@@ -260,6 +263,28 @@ func orgPromptWF(name string, extra string) string {
 	return "name: " + name + "\n" + extra + "steps:\n  - id: a\n    prompt: hi\n    output_schema:\n      type: object\n"
 }
 
+// orgGitDrift makes dir a git repository with everything committed, then
+// changes file without committing it: drift (proposals.go) to show.
+func orgGitDrift(t *testing.T, dir, file string) {
+	t.Helper()
+	git := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "-c", "init.defaultBranch=main"}, args...)...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("add", "-A")
+	git("commit", "-q", "-m", "fixture")
+	f, err := os.OpenFile(filepath.Join(dir, file), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("# globex-secret-drift\n")
+	_ = f.Close()
+}
+
 // orgYAML writes one workflow file.
 func orgYAML(t *testing.T, dir, file, body string) {
 	t.Helper()
@@ -342,11 +367,12 @@ func newOrgFixture(t *testing.T, cfgFile string) *orgFixture {
 	}
 	t.Cleanup(func() { eng.WaitIdle(30 * time.Second) })
 	f.eng = eng
-	f.h = New(eng, st, nil, addr, "", nil)
 	bl, err := blob.OpenFolder(filepath.Join(root, "blobs"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The blob store serves run artifacts (a real globex artifact below).
+	f.h = New(eng, st, bl, addr, "", nil)
 	f.bundles = orgBundleRouter(eng, st, bl)
 
 	// Tenants and their projects.
@@ -432,6 +458,42 @@ func newOrgFixture(t *testing.T, cfgFile string) *orgFixture {
 	}
 	f.runG = f.runsG[0]
 
+	// A globex run waiting on a person: approve, reject, input, answer and
+	// cancel address a real pause (they must 404 and change nothing).
+	{
+		r, err := st.CreateRun(ctx, orgGlobexP, orgGlobexW, json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.EnsureStep(ctx, r.ID, "a", 0); err != nil {
+			t.Fatal(err)
+		}
+		waiting := "awaiting_approval"
+		if err := st.PatchStep(ctx, r.ID, "a", model.StepPatch{Status: &waiting}); err != nil {
+			t.Fatal(err)
+		}
+		_ = st.UpdateRun(ctx, r.ID, waiting, "a", "")
+		f.runW = r.ID.String()
+	}
+
+	// A real artifact of globex's first run, in the blob store.
+	{
+		const body = "globex-secret-artifact"
+		if err := bl.Put(ctx, "artifacts/globex-report.txt", strings.NewReader(body), int64(len(body)), "text/plain"); err != nil {
+			t.Fatal(err)
+		}
+		a := &store.Artifact{RunID: uuid.MustParse(f.runG), StepID: "a", Name: "report.txt",
+			ObjectKey: "artifacts/globex-report.txt", ContentType: "text/plain", SizeBytes: int64(len(body))}
+		if err := st.CreateArtifact(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		f.artG = a.ID.String()
+	}
+
+	// Real drift: globex's project is a git repository with an uncommitted
+	// change to globex-only, so the drift routes have something to show.
+	orgGitDrift(t, f.dirs[orgGlobexP], "globex-only.yaml")
+
 	// State.
 	for _, s := range []struct{ scope, name, key, val string }{
 		{"workflow", orgGlobexW, "gkey", "globex-secret-state"},
@@ -479,7 +541,7 @@ func newOrgFixture(t *testing.T, cfgFile string) *orgFixture {
 	}
 	_ = st.SetChannelMessageOutcome(ctx, "chat", "g1", f.runG, "started")
 
-	f.globexMarkers = append([]string{orgGlobexP, orgGlobexW, orgGlobexT, "globex-deploy", "globex-secret", "globex-chat", f.propG, f.digG}, f.runsG...)
+	f.globexMarkers = append([]string{orgGlobexP, orgGlobexW, orgGlobexT, "globex-deploy", "globex-secret", "globex-chat", f.propG, f.digG, f.runW, f.artG}, f.runsG...)
 	f.acmeMarkers = []string{orgAcmeP, orgAcmeW, f.runA, f.propA, f.digA, "acme-visible", "acme-chat"}
 	return f
 }
@@ -613,11 +675,12 @@ func (f *orgFixture) placeholders(ghost bool) *strings.Replacer {
 		return strings.NewReplacer(
 			"{GWQ}", "ghost-app%2Fghost-only", "{GP}", "ghost-app", "{GW}", "ghost-only", "{GT}", "ghost-starter",
 			"{GR}", "2f1c9a3e-0000-4000-8000-000000000000", "{GPROP}", "2f1c9a3e-0000-4000-8000-000000000001",
+			"{GRW}", "2f1c9a3e-0000-4000-8000-000000000003", "{GART}", "2f1c9a3e-0000-4000-8000-000000000002",
 			"{GDIG}", "sha256:"+strings.Repeat("c", 64))
 	}
 	return strings.NewReplacer(
 		"{GWQ}", orgGlobexP+"%2F"+orgGlobexW, "{GP}", orgGlobexP, "{GW}", orgGlobexW, "{GT}", orgGlobexT,
-		"{GR}", f.runG, "{GPROP}", f.propG, "{GDIG}", f.digG)
+		"{GR}", f.runG, "{GPROP}", f.propG, "{GDIG}", f.digG, "{GRW}", f.runW, "{GART}", f.artG)
 }
 
 func fillBody(body any, rep *strings.Replacer) any {
@@ -699,8 +762,8 @@ func orgCases() []orgCase {
 	add(d("save workflow qualified", "PUT", "/api/workflows/{GWQ}", orgDef(orgGlobexP+"/"+orgGlobexW)))
 	// ?project= decides the directory a save writes into.
 	add(d("save NEW workflow into globex via ?project=", "PUT", "/api/workflows/planted?project={GP}", orgDef("planted")))
-	// Double-encoded slash: must not decode its way to globex's workflow.
-	add(orgCase{name: "get workflow double-encoded", kind: deny404, method: "GET", path: "/api/workflows/{GP}%252F{GW}", noProbe: true})
+	// (A double-encoded slash, which no superadmin reaches either, is
+	// TestOrgDoubleEncodedNameReachesNothing.)
 
 	// ---- templates ----
 	add(l("list templates", "/api/templates", true))
@@ -719,10 +782,12 @@ func orgCases() []orgCase {
 	add(l("list runs ?workflow=globex", "/api/runs?workflow={GW}", false))
 	add(d("get run", "GET", "/api/runs/{GR}", nil))
 	add(d("run events stream", "GET", "/api/runs/{GR}/events", nil))
-	for _, a := range []string{"approve", "reject", "input", "answer", "retry", "cancel"} {
-		add(d("run "+a, "POST", "/api/runs/{GR}/"+a, map[string]any{}))
+	// A pause is resolved on the WAITING run; retry needs a finished one.
+	for _, a := range []string{"approve", "reject", "input", "answer", "cancel"} {
+		add(d("run "+a, "POST", "/api/runs/{GRW}/"+a, map[string]any{"stepId": "a"}))
 	}
-	add(orgCase{name: "run artifact", kind: deny404, method: "GET", path: "/api/runs/{GR}/artifacts/" + uuid.NewString(), noProbe: true})
+	add(d("run retry", "POST", "/api/runs/{GR}/retry", map[string]any{"stepId": "a"}))
+	add(d("run artifact", "GET", "/api/runs/{GR}/artifacts/{GART}", nil))
 	add(d("run state read", "GET", "/api/runs/{GR}/state?scope=workflow", nil))
 	add(d("run state write", "POST", "/api/runs/{GR}/state", map[string]any{"scope": "workflow", "key": "gkey", "value": "pwned"}))
 	add(d("run state delete", "DELETE", "/api/runs/{GR}/state/gkey?scope=workflow", nil))
@@ -775,6 +840,7 @@ func (f *orgFixture) witness() map[string]string {
 		"/api/workflows/" + orgGlobexW + "/memory/file?target=index&project=" + orgGlobexP,
 		"/api/runs?project=" + orgGlobexP,
 		"/api/runs/" + f.runG,
+		"/api/runs/" + f.runW,
 		"/api/proposals?project=" + orgGlobexP,
 		"/api/state?scope=project&name=" + orgGlobexP,
 		"/api/conversations",
@@ -788,6 +854,11 @@ func (f *orgFixture) witness() map[string]string {
 	}
 	var files []string
 	_ = filepath.Walk(f.dirs[orgGlobexP], func(p string, info os.FileInfo, err error) error {
+		// git's own bookkeeping (an index refreshed by a read) is not
+		// globex's data; the working tree is.
+		if err == nil && info.IsDir() && info.Name() == ".git" {
+			return filepath.SkipDir
+		}
 		if err == nil && !info.IsDir() {
 			raw, _ := os.ReadFile(p)
 			files = append(files, p+"="+string(raw))
@@ -1445,6 +1516,15 @@ var orgRouteAllowList = map[string]string{
 	"POST /api/channels/{name}/receive": "OPEN: server-level channel adapters",
 	"POST /api/modules/{name}/call":     "OPEN: a module command run belongs to which tenant?",
 	"POST /api/judge":                   "OPEN: spends the server's classifier key; no tenant data",
+
+	// Outside /api.
+	"GET /device":                      "the device grant's page; no tenant data",
+	"GET /auth/browser":                "sign-in redirect; no tenant data",
+	"GET /*":                           "the UI's static files",
+	"GET /metrics":                     "operator: the whole server's numbers, superadmin-only with organizations (TestOrgPrometheusIsTheOperatorsWithOrganizations)",
+	"POST /hooks/{project}/{workflow}": "token door: a hook token fires only its own project's workflow, under the run guard (TestOrgHooksResolveInsideTheTokensProjectAndAreGuarded)",
+	"* /mcp/{project}":                 "token door: an MCP token reaches only its own project (TestOrgMCPTokenStaysInItsProject)",
+	"* /mcp/{project}/{workflow}":      "token door: an MCP token reaches only its own project's workflow (TestOrgMCPTokenStaysInItsProject)",
 }
 
 // Every browser route under /api/ is tenant-checked by a case in orgCases(),
@@ -1476,16 +1556,20 @@ func TestOrgEveryBrowserRouteIsTenantChecked(t *testing.T) {
 	}
 
 	routes := map[string]bool{}
+	// EVERY route, not only /api/: the public doors (/hooks, /mcp) and
+	// /metrics start runs or read the whole server, so they need a case or
+	// a reasoned entry like any browser route. A route registered for every
+	// method (HandleFunc) is named once, as "* <route>".
+	perRoute := map[string]int{}
 	if err := chi.Walk(mux, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
-		if strings.HasPrefix(route, "/api/") {
-			routes[method+" "+route] = true
-		}
+		routes[method+" "+route] = true
+		perRoute[route]++
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	f := &orgFixture{runG: uuid.NewString(), propG: uuid.NewString(), digG: "sha256:" + strings.Repeat("b", 64)}
+	f := &orgFixture{runG: uuid.NewString(), runW: uuid.NewString(), artG: uuid.NewString(), propG: uuid.NewString(), digG: "sha256:" + strings.Repeat("b", 64)}
 	rep := f.placeholders(false)
 	covered := map[string][]string{}
 	for _, c := range orgCases() {
@@ -1502,6 +1586,12 @@ func TestOrgEveryBrowserRouteIsTenantChecked(t *testing.T) {
 		covered[key] = append(covered[key], c.name)
 	}
 
+	for r := range routes {
+		if _, route, _ := strings.Cut(r, " "); perRoute[route] > 3 {
+			delete(routes, r)
+			routes["* "+route] = true
+		}
+	}
 	var missing, stale []string
 	for r := range routes {
 		if _, ok := orgRouteAllowList[r]; ok {

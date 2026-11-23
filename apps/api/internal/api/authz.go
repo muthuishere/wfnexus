@@ -266,6 +266,10 @@ func (s *Server) authorize(next http.Handler) http.Handler {
 			notFound(w)
 			return
 		}
+		if orgMember(r) && operatorOnly(r) {
+			writeErr(w, http.StatusForbidden, errors.New("forbidden: this is the operator's"))
+			return
+		}
 		// A grant at the addressed scope (ADR 0028) allows what reading
 		// alone does not.
 		if !s.can(r, perm) && !s.scopedAllows(r) {

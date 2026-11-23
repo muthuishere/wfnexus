@@ -3,14 +3,20 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/muthuishere/wfnexus/apps/api/internal/config"
+	"github.com/muthuishere/wfnexus/apps/api/internal/engine"
+	"github.com/muthuishere/wfnexus/apps/api/internal/skills"
 	"github.com/muthuishere/wfnexus/apps/api/internal/store"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
 )
@@ -250,8 +256,8 @@ func TestOrgStateAndMemoryAreKeptPerTenant(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		who       *orgUser
-		run       string
+		who        *orgUser
+		run        string
 		own, other string
 	}{{f.alice, ra, "acme-own-state", "globex-own-state"}, {f.bob, rg, "globex-own-state", "acme-own-state"}} {
 		for _, p := range []string{
@@ -399,5 +405,398 @@ func TestOrgMetricsLeaveOutTheRunners(t *testing.T) {
 	}
 	if m := read(f.carol); m.Workers.Total != 1 {
 		t.Errorf("carol (no tenant) lost the runners: %+v", m.Workers)
+	}
+}
+
+// ---- public doors ----
+
+// An MCP token reaches only its own project: acme's token for its `deploy`
+// never reaches globex's `deploy`, neither by the workflow door nor by the
+// project door.
+func TestOrgMCPTokenStaysInItsProject(t *testing.T) {
+	f := newOrgFixture(t, "")
+	r := f.do(f.root, "POST", "/api/workflows/"+orgAcmeP+"%2F"+orgShared+"/expose/mcp", map[string]any{})
+	var v struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(r.body), &v); err != nil || v.Token == "" {
+		t.Fatalf("issuing an mcp token: %d %.200s", r.code, r.body)
+	}
+	call := func(path string) int {
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`))
+		req.Header.Set("Authorization", "Bearer "+v.Token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		f.h.ServeHTTP(w, req)
+		return w.Code
+	}
+	for _, p := range []string{"/mcp/" + orgGlobexP + "/" + orgShared, "/mcp/" + orgGlobexP} {
+		if c := call(p); c != http.StatusUnauthorized {
+			t.Errorf("acme's MCP token on %s: got %d, want 401", p, c)
+		}
+	}
+	if c := call("/mcp/" + orgAcmeP + "/" + orgShared); c == http.StatusUnauthorized {
+		t.Errorf("acme's MCP token no longer reaches acme's own %q: %d", orgShared, c)
+	}
+}
+
+// ---- end to end: a real sign-in, no injected subject ----
+
+// orgE2EServer is a server off loopback (every request needs a real
+// credential) with the organization provider of the sign-in tests, and its
+// own work directory so projects people create stay in the test's temp dir.
+func orgE2EServer(t *testing.T, op *mockOP) (http.Handler, *store.Store) {
+	t.Helper()
+	t.Setenv("TEST_SSO_SECRET", "s3cret-value")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wfnexus.db")
+	if err := store.Migrate("sqlite", path); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(context.Background(), "sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	for name, perms := range DefaultRoles() {
+		if err := st.UpsertRole(context.Background(), name, perms); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const addr = "0.0.0.0:8090"
+	cfg := config.Config{Addr: addr, Auth: orgConfig(op, nil), PublicURL: testPublicURL,
+		WorkDir: filepath.Join(dir, "work"), WorkflowsDir: filepath.Join(dir, "local"), ArtifactDir: filepath.Join(dir, "artifacts"),
+		SecretKeyEnv: "WFX_ORGTEST_NO_SUCH_KEY", SecretKeyPath: filepath.Join(dir, "secret.key")}
+	eng := engine.New(cfg, st, nil, map[string]*workflow.Definition{}, skills.Load(), nil)
+	t.Cleanup(func() { eng.WaitIdle(10 * time.Second) })
+	return New(eng, st, nil, addr, "", nil), st
+}
+
+// Two people sign in through the OIDC provider, each into their own
+// organization, and each starts a project called "x". Each reaches their own
+// by its short name and never the other's, by any name; the platform's own
+// (default-tenant) project is not theirs either.
+func TestOrgEndToEndSignInCrossTenantIsNotFound(t *testing.T) {
+	op := newMockOP(t, "s3cret-value")
+	h, _ := orgE2EServer(t, op)
+	signIn := func(sub, user, org string) string {
+		op.sub = sub
+		op.userinfo["preferred_username"] = user
+		idClaims(op, map[string]any{"tid": org, "roles": "Org.Admin"})
+		w, _ := oauthFlow(t, h, "sso", nil)
+		if w.Code != 303 || oauthSession(w) == "" {
+			t.Fatalf("sign-in of %s into %s: %d %s", user, org, w.Code, w.Body)
+		}
+		return oauthSession(w)
+	}
+	ann := signIn("e2e-ann", "ann", "acme")
+	gus := signIn("e2e-gus", "gus", "globex")
+	for _, c := range []string{ann, gus} {
+		if r := withCookie(h, "POST", "/api/projects", c, map[string]any{"name": "x", "create": true}); r.Code != 201 {
+			t.Fatalf("creating project x: %d %s", r.Code, r.Body)
+		}
+	}
+	acmeX := storedProjectName(store.OrgTenantID("sso", "acme"), "x")
+	globexX := storedProjectName(store.OrgTenantID("sso", "globex"), "x")
+	own := func(cookie, stored string) {
+		r := withCookie(h, "GET", "/api/projects/x", cookie, nil)
+		if r.Code != 200 || !strings.Contains(r.Body.String(), stored) {
+			t.Errorf("GET /api/projects/x: want the caller's own %s, got %d %.300s", stored, r.Code, r.Body)
+		}
+	}
+	own(ann, acmeX)
+	own(gus, globexX)
+	for _, c := range []struct {
+		who, cookie, other string
+	}{{"ann", ann, globexX}, {"gus", gus, acmeX}} {
+		for _, p := range []string{"/api/projects/" + c.other, "/api/projects/local", "/api/projects/" + c.other + "/env"} {
+			if r := withCookie(h, "GET", p, c.cookie, nil); r.Code != 404 {
+				t.Errorf("%s GET %s: got %d, want 404: %.200s", c.who, p, r.Code, r.Body)
+			}
+		}
+		if r := withCookie(h, "GET", "/api/projects", c.cookie, nil); strings.Contains(r.Body.String(), c.other) {
+			t.Errorf("%s lists the other organization's project: %.300s", c.who, r.Body)
+		}
+	}
+}
+
+// ---- the default tenant, from both sides ----
+
+// An organization's person does not reach the unbound project of the
+// platform (the default tenant's) by any name.
+func TestOrgCannotReachTheDefaultTenantsProject(t *testing.T) {
+	f := newOrgFixture(t, "")
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", "/api/projects/" + orgSoloP, nil},
+		{"GET", "/api/projects/" + orgSoloP + "/env", nil},
+		{"GET", "/api/workflows/solo-wf", nil},
+		{"GET", "/api/workflows/" + orgSoloP + "%2Fsolo-wf", nil},
+		{"POST", "/api/workflows/solo-wf/runs", map[string]any{}},
+		{"PUT", "/api/workflows/planted?project=" + orgSoloP, orgDef("planted")},
+	} {
+		for _, who := range []*orgUser{f.alice, f.mallory} {
+			if r := f.do(who, c.method, c.path, c.body); r.code != 404 {
+				t.Errorf("%s %s %s: got %d, want 404: %.200s", who.name, c.method, c.path, r.code, r.body)
+			}
+		}
+	}
+	if r := f.do(f.alice, "GET", "/api/projects", nil); strings.Contains(r.body, `"`+orgSoloP+`"`) {
+		t.Errorf("alice lists the default tenant's project: %.300s", r.body)
+	}
+}
+
+// A person in no organization, on an install that has organizations, sees
+// the default tenant only: every unbound project, no bound one.
+func TestOrgTenantlessSeesOnlyTheDefaultTenant(t *testing.T) {
+	f := newOrgFixture(t, "")
+	r := f.do(f.carol, "GET", "/api/projects", nil)
+	if !strings.Contains(r.body, `"`+orgSoloP+`"`) {
+		t.Errorf("carol does not list the unbound project: %.300s", r.body)
+	}
+	for _, bound := range []string{orgAcmeP, orgGlobexP} {
+		if strings.Contains(r.body, `"`+bound+`"`) {
+			t.Errorf("carol lists the bound project %s: %.300s", bound, r.body)
+		}
+		if g := f.do(f.carol, "GET", "/api/projects/"+bound, nil); g.code != 404 {
+			t.Errorf("carol GET a bound project %s: got %d, want 404", bound, g.code)
+		}
+	}
+	for _, p := range []string{"/api/workflows/" + orgAcmeW, "/api/runs/" + f.runG, "/api/runs/" + f.runA} {
+		if g := f.do(f.carol, "GET", p, nil); g.code != 404 {
+			t.Errorf("carol GET %s: got %d, want 404", p, g.code)
+		}
+	}
+	if g := f.do(f.carol, "GET", "/api/projects/"+orgSoloP, nil); g.code != 200 {
+		t.Errorf("carol cannot read the unbound project: %d", g.code)
+	}
+}
+
+// ---- positive twins: the owner is not refused ----
+
+// For every request another tenant is refused with 404, globex's own member
+// (bob) is not: the 404s are the boundary's doing, not a broken route.
+func TestOrgOwnerIsNotRefusedWhereOthersGet404(t *testing.T) {
+	// The same request, made by globex's own: only what names ACME in it
+	// changes — the person granted a role (a grant never crosses the
+	// boundary, so an acme person is unknown to bob) and the project a copy
+	// goes into.
+	own := strings.NewReplacer("/members/mallory", "/members/bob", "/members/alice", "/members/bob")
+	ownBody := func(b any) any {
+		if m, ok := b.(map[string]any); ok && m["project"] == orgAcmeP {
+			c := map[string]any{}
+			for k, v := range m {
+				c[k] = v
+			}
+			c["project"] = orgGlobexP
+			return c
+		}
+		return b
+	}
+	// Reads share one fixture and run first: every fixture resets the
+	// database, so a write's fresh fixture would empty the shared one.
+	var reads, writes []orgCase
+	for _, c := range orgCases() {
+		if c.kind != deny404 || c.noProbe {
+			continue
+		}
+		if c.method == "GET" {
+			reads = append(reads, c)
+		} else {
+			writes = append(writes, c)
+		}
+	}
+	shared := newOrgFixture(t, "")
+	check := func(t *testing.T, f *orgFixture, c orgCase) {
+		rep := f.placeholders(false)
+		path := own.Replace(rep.Replace(c.path))
+		res := f.call(f.handlerFor(c), f.bob, c.method, path, ownBody(fillBody(c.body, rep)))
+		if res.code == http.StatusNotFound {
+			t.Errorf("bob (globex's own) %s %s: 404 %.200s", c.method, path, res.body)
+		}
+	}
+	for _, c := range reads {
+		c := c
+		t.Run(c.name, func(t *testing.T) { check(t, shared, c) })
+	}
+	for _, c := range writes {
+		c := c
+		t.Run(c.name, func(t *testing.T) { check(t, newOrgFixture(t, ""), c) })
+	}
+}
+
+// ---- the operator's routes ----
+
+// Every route the allow-list calls the superadmin's, and the server-level
+// routes the decision keeps for the operator, refuse an organization's
+// org-admin and member (403 or 404).
+func TestOrgOperatorRoutesAreRefusedToOrganizations(t *testing.T) {
+	f := newOrgFixture(t, "")
+	fill := strings.NewReplacer("{name}", "x", "{tenant}", orgAcme, "{id}", uuid.NewString(), "{key}", "K",
+		"{account}", "a", "{watch}", "w", "{profile}", "p", "{tag}", "t", "{provider}", "sso")
+	var reqs []string
+	for r, why := range orgRouteAllowList {
+		if strings.HasPrefix(why, "superadmin") {
+			reqs = append(reqs, r)
+		}
+	}
+	reqs = append(reqs, "POST /api/channels/send", "POST /api/channels/{name}/receive", "POST /api/modules/{name}/call",
+		"POST /api/judge", "GET /api/doctor", "GET /api/doctor/wfx", "GET /api/channels",
+		"GET /api/modules/{name}/services/{account}/watches")
+	sort.Strings(reqs)
+	for _, rq := range reqs {
+		method, route, _ := strings.Cut(rq, " ")
+		path := fill.Replace(route)
+		for _, who := range []*orgUser{f.alice, f.mallory} {
+			if r := f.do(who, method, path, map[string]any{}); r.code != 403 && r.code != 404 {
+				t.Errorf("%s %s %s: got %d, want 403 or 404: %.200s", who.name, method, path, r.code, r.body)
+			}
+		}
+	}
+	// The operator still reaches the reads.
+	for _, p := range []string{"/api/doctor", "/api/channels"} {
+		if r := f.do(f.root, "GET", p, nil); r.code != 200 {
+			t.Errorf("the superadmin lost GET %s: %d", p, r.code)
+		}
+	}
+}
+
+// ---- real drift, a double-encoded name ----
+
+// globex's project has real drift: the superadmin sees it; acme proposes it
+// neither by naming globex nor by listing everything.
+func TestOrgRealDriftStaysInItsTenant(t *testing.T) {
+	f := newOrgFixture(t, "")
+	if r := f.do(f.root, "GET", "/api/proposals/drift?project="+orgGlobexP, nil); !strings.Contains(r.body, orgGlobexW) {
+		t.Fatalf("fixture: the superadmin sees no drift in globex: %d %.300s", r.code, r.body)
+	}
+	if r := f.do(f.alice, "GET", "/api/proposals/drift", nil); strings.Contains(r.body, orgGlobexW) {
+		t.Errorf("alice's drift listing shows globex's: %.300s", r.body)
+	}
+	before, _ := f.st.ListProposals(context.Background(), store.ProposalFilter{Project: orgGlobexP})
+	if r := f.do(f.alice, "POST", "/api/proposals/drift", map[string]any{"project": orgGlobexP, "workflow": orgGlobexW}); r.code != 404 {
+		t.Errorf("alice proposing globex's drift: got %d, want 404: %.200s", r.code, r.body)
+	}
+	if after, _ := f.st.ListProposals(context.Background(), store.ProposalFilter{Project: orgGlobexP}); len(after) != len(before) {
+		t.Errorf("a proposal appeared in globex (%d -> %d)", len(before), len(after))
+	}
+	// The real artifact: the superadmin reads it, acme gets 404.
+	if r := f.do(f.root, "GET", "/api/runs/"+f.runG+"/artifacts/"+f.artG, nil); r.code != 200 || !strings.Contains(r.body, "globex-secret-artifact") {
+		t.Errorf("fixture: the superadmin cannot read globex's artifact: %d %.200s", r.code, r.body)
+	}
+}
+
+// A double-encoded slash is not decoded twice: it reaches nothing, for the
+// superadmin as for anyone.
+func TestOrgDoubleEncodedNameReachesNothing(t *testing.T) {
+	f := newOrgFixture(t, "")
+	for _, who := range []*orgUser{f.root, f.alice, f.mallory} {
+		if r := f.do(who, "GET", "/api/workflows/"+orgGlobexP+"%252F"+orgGlobexW, nil); r.code != 404 || len(f.leaks(r.body)) > 0 {
+			t.Errorf("%s GET a double-encoded name: %d %.200s", who.name, r.code, r.body)
+		}
+	}
+}
+
+// ---- inside one organization: member vs org-admin ----
+
+func TestOrgMemberAndOrgAdminInsideOneOrg(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	u := &store.User{Name: "dave"}
+	if err := f.st.CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.st.SetSubject(ctx, u.ID, orgProviderName, "sub-dave"); err != nil || !ok {
+		t.Fatalf("SetSubject: %v %v", ok, err)
+	}
+	if err := f.st.BindUserTenant(ctx, u.ID, orgAcme, orgRoleMember); err != nil {
+		t.Fatal(err)
+	}
+	dave := &orgUser{name: "dave", tenant: orgAcme, orgRole: orgRoleMember, u: u}
+	adminOnly := []struct {
+		method, path string
+		body         any
+	}{
+		{"PUT", "/api/projects/" + orgAcmeP + "/members/mallory", map[string]any{"role": "project_admin"}},
+		{"POST", "/api/projects/" + orgAcmeP + "/expose/mcp", map[string]any{}},
+		{"GET", "/api/projects/" + orgAcmeP + "/env", nil},
+		{"PUT", "/api/projects/" + orgAcmeP + "/env", map[string]any{"key": "K", "value": "v"}},
+		{"PATCH", "/api/projects/" + orgAcmeP, map[string]any{"category": "security"}},
+		{"PUT", "/api/workflows/" + orgAcmeW + "/members/mallory", map[string]any{"role": "workflow_runner"}},
+		{"POST", "/api/workflows/" + orgAcmeW + "/expose/hook", map[string]any{}},
+	}
+	for _, c := range adminOnly {
+		if r := f.do(dave, c.method, c.path, c.body); r.code != 403 {
+			t.Errorf("dave (member) %s %s: got %d, want 403: %.200s", c.method, c.path, r.code, r.body)
+		}
+		if r := f.do(f.alice, c.method, c.path, c.body); r.code/100 != 2 {
+			t.Errorf("alice (org-admin) %s %s: got %d, want 2xx: %.200s", c.method, c.path, r.code, r.body)
+		}
+	}
+	// What a member may do in the tenant.
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", "/api/projects/" + orgAcmeP, nil},
+		{"POST", "/api/workflows/" + orgAcmeW + "/runs", map[string]any{}},
+		{"PUT", "/api/workflows/dave-wf?project=" + orgAcmeP, orgDef("dave-wf")},
+		{"POST", "/api/projects", map[string]any{"name": "daves", "create": true}},
+	} {
+		if r := f.do(dave, c.method, c.path, c.body); r.code/100 != 2 {
+			t.Errorf("dave (member) %s %s: got %d, want 2xx: %.200s", c.method, c.path, r.code, r.body)
+		}
+	}
+}
+
+// ---- listings: filters, limits and totals ----
+
+// Whatever the filters, limits and windows, an organization's listings hold
+// none of another tenant's items and its totals count its own only.
+func TestOrgListingsFiltersAndTotalsStayInTheTenant(t *testing.T) {
+	f := newOrgFixture(t, "")
+	for _, p := range []string{
+		"/api/runs?limit=1", "/api/runs?limit=500", "/api/runs?status=succeeded", "/api/runs?status=awaiting_approval",
+		"/api/runs?status=succeeded,awaiting_approval&limit=2", "/api/runs?workflow=" + orgShared,
+		"/api/proposals?status=pending", "/api/proposals?workflow=" + orgGlobexW,
+		"/api/conversations?limit=1", "/api/conversations?limit=500",
+		"/api/channels/messages?limit=1", "/api/channels/messages?channel=chat",
+		"/api/templates", "/api/workflows", "/api/projects", "/api/sources",
+	} {
+		r := f.do(f.alice, "GET", p, nil)
+		if hits := f.leaks(r.body); len(hits) > 0 {
+			t.Errorf("alice GET %s shows another tenant's items %v", p, hits)
+		}
+	}
+	for _, p := range []string{"/api/bundles?name=" + orgGlobexW, "/api/bundles?kind=workflow"} {
+		if r := f.call(f.bundles, f.alice, "GET", p, nil); len(f.leaks(r.body)) > 0 {
+			t.Errorf("alice GET %s shows another tenant's bundles", p)
+		}
+	}
+	for _, w := range []string{"24h", "7d", "30d"} {
+		var m store.Metrics
+		r := f.do(f.alice, "GET", "/api/metrics?window="+w, nil)
+		if err := json.Unmarshal([]byte(r.body), &m); err != nil {
+			t.Fatalf("%d %s", r.code, r.body)
+		}
+		total := 0
+		for _, n := range m.Runs.ByStatus {
+			total += n
+		}
+		if m.Runs.Total != 1 || total != 1 || m.Queue.RunsQueued+m.Queue.RunsRunning != 0 || m.Approvals.Waiting != 0 {
+			t.Errorf("window %s: alice's totals count globex (total %d, by status %d, live %d/%d, waiting %d)",
+				w, m.Runs.Total, total, m.Queue.RunsQueued, m.Queue.RunsRunning, m.Approvals.Waiting)
+		}
+	}
+	// The project listing's run counts are the tenant's.
+	var ps []map[string]any
+	_ = json.Unmarshal([]byte(f.do(f.alice, "GET", "/api/projects", nil).body), &ps)
+	for _, p := range ps {
+		if p["name"] == orgAcmeP && fmt.Sprint(p["runs"]) != "1" {
+			t.Errorf("acme-app's run count for alice: %v", p["runs"])
+		}
 	}
 }

@@ -259,6 +259,25 @@ func (s *Server) stateProject(scope, name string) string {
 	return ""
 }
 
+// operatorOnly names the routes that are the server's and not any tenant's,
+// which a person in an organization is refused (403) even where any
+// signed-in person may otherwise read them (#189): the channel adapters and
+// sending or receiving on them, module commands and module service watches,
+// the server's classifier, and the server's health report.
+func operatorOnly(r *http.Request) bool {
+	path := r.URL.EscapedPath()
+	switch {
+	case path == "/api/channels", path == "/api/channels/send",
+		strings.HasPrefix(path, "/api/channels/") && strings.HasSuffix(path, "/receive"):
+		return true
+	case path == "/api/judge", path == "/api/doctor", strings.HasPrefix(path, "/api/doctor/"):
+		return true
+	case strings.HasPrefix(path, "/api/modules/") && (strings.HasSuffix(path, "/call") || strings.Contains(path, "/watches")):
+		return true
+	}
+	return false
+}
+
 // ---- project names inside an organization ----
 
 // orgProjectSep joins a tenant and the short name its people gave a project.
