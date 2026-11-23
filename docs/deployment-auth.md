@@ -100,9 +100,17 @@ only the superadmin can get in, by password).
 
 People, their organization and their role (org-admin or member) come from the
 identity provider on every sign-in (ADR 0035): add, remove or change a person
-in SaaS (`dsaas`), not here. There are no local users to manage. Server-wide
-roles for a provider-made account (`wfx member add`, `wfx user role NAME
-superadmin`) are still granted here, by the superadmin.
+in SaaS (`dsaas`), not here. There are no local users to manage. Project and
+workflow roles inside a person's organization (`wfx member add`) are still
+granted here.
+
+Do **not** make a SaaS-signed-in account superadmin (`wfx user role NAME
+superadmin`): the SaaS provider sets `orgClaim`, and ADR 0035 refuses a
+superadmin through an organization provider (401, and its sessions stop being
+served), so that command locks the person out. Until a `superadminClaim` is
+built (docs/proposals/saas-superadmin-claim.md), the break-glass `admin` is
+the only superadmin, and superadmin-only work (global state, module installs,
+channel adapters, operator routes) goes through break-glass.
 
 ### Break-glass: when SaaS sign-in is down
 

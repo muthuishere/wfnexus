@@ -233,6 +233,11 @@ func TestSaaSOnlyOIDCSignInMakesTheAccount(t *testing.T) {
 // names a new account; under breakglass not one makes a user. (The OIDC
 // callback is a GET and is the one way in, proved above.)
 func TestSaaSOnlyNoRouteCreatesAnAccount(t *testing.T) {
+	// The superadmin leg really runs every write route (carry, package and
+	// builtin installs, source imports), so it gets a HOME of its own.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
 	h, st := saasServer(t, config.PasswordSignInBreakglass, newMockOP(t, "s3cret-value"))
 	pwUser(t, st, "admin", RoleSuperadmin, "admin-password-123", false)
 	person := user(t, st, "ana", "", "")

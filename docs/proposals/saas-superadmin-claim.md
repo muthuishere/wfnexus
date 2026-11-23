@@ -45,19 +45,26 @@ providers:
    or `allowedOrgs` to pass. It is a separate account from the same person's
    org account (a separate subject key or name suffix), so losing the claim
    never leaves an unscoped session behind on the org account.
-5. **Granted per sign-in, revoked per sign-in.** The role is set when the
+5. **Recorded at sign-in, checked on every request.** ADR 0035 refuses an
+   org-provider superadmin on every request, where there is no id_token. So
+   the sign-in that matched the claim records it server side (a row or column
+   naming the provider and the claim it matched, written with the role), and
+   the per-request check serves a superadmin from an org provider only with
+   that record. A superadmin role set any other way (`wfx user role`, a direct
+   update) on an org-provider account is still refused per request.
+6. **Granted per sign-in, revoked per sign-in.** The role is set when the
    claim matches and removed at the next sign-in where it does not, with the
    same "never remove the last superadmin" lock as role sync. A session whose
    account lost the claim is refused on the next request that re-reads it.
-6. **Logged.** Every grant, every refusal (claim present with the wrong value
+7. **Logged.** Every grant, every refusal (claim present with the wrong value
    or shape) and every revoke writes an `auth: AUDIT` line with the provider,
    subject, claim name and value quoted. Never the token.
-7. **Refused at load when unsafe:** `superadminClaim` on a provider without an
+8. **Refused at load when unsafe:** `superadminClaim` on a provider without an
    id_token (github, ldap); an empty `claim` or `value`; `claim` equal to
    `orgClaim` or `roleClaim` (one claim must not mean both "your organization
    role" and "operator"); `defaultRole`/`groupRoles` granting superadmin beside
    it.
-8. **Break-glass is unchanged.** The first-boot `admin` keeps its password at
+9. **Break-glass is unchanged.** The first-boot `admin` keeps its password at
    `/login?breakglass=1` and `wfx login --user admin`.
 
 ADR 0035's consequence would read: "No superadmin through an organization
@@ -73,6 +80,9 @@ id_token carrying that exact claim value signs in as superadmin, unscoped."
 - The claim in **userinfo only** (not the id_token) does not grant.
 - Wrong value, different case, a prefix/superstring, a number, an object, an
   empty string: no grant, an audit line, an ordinary org sign-in (or refusal).
+- Per request: an org-provider account given superadmin without the sign-in
+  record (`wfx user role`, a direct update) is still refused (401) on its
+  existing session, refresh and CLI token; with the record it is served.
 - Claim removed in the IdP: the next sign-in revokes superadmin; an existing
   session/refresh token of that account stops being served.
 - Revoking the last superadmin through a lost claim is refused (the lock), and
