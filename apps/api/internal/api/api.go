@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -40,6 +41,8 @@ type Server struct {
 	eng   *engine.Engine
 	store *store.Store
 	blob  blob.Store
+	// bindLocks serialises binds of one project (tenants.go).
+	bindLocks sync.Map // project -> *sync.Mutex
 	// uiDir is a built bundle ON DISK; uiFS is the copy compiled into the
 	// binary. The directory WINS whenever it holds an index.html — a developer
 	// who just ran `npm run build`, and the tarball that ships a `ui/` folder,

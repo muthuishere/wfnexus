@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -151,8 +152,18 @@ func (s *Server) bindTenantProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errors.New("project is required"))
 		return
 	}
+	// One bind of a project at a time (#189): the check, the state move,
+	// the binding and any undo below are one act. Two binds of the same
+	// unbound project racing — to two tenants — let the loser's undo move
+	// back the rows the winner had moved, leaving the winner's state under
+	// bare keys (read as the default tenant's). A process lock is enough
+	// here: the server runs as ONE instance (SQLite). Several replicas
+	// would need the move inside BindProject's transaction instead.
+	mu, _ := s.bindLocks.LoadOrStore(b.Project, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
 	// Already bound: to this tenant it is a no-op that moves nothing; to
-	// another it is refused before anything moves (#189).
+	// another it is refused before anything moves.
 	switch cur, err := s.store.ProjectTenant(r.Context(), b.Project); {
 	case err != nil:
 		writeErr(w, 500, err)

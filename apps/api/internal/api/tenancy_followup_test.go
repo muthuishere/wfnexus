@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1518,6 +1519,10 @@ func testOrgFailedBindUndoesOnlyItsOwnMoves(t *testing.T) {
 	ctx := context.Background()
 	qualified := orgSoloP + "/solo-wf"
 	_ = f.st.PutState(ctx, "workflow", qualified, "pre", "already-qualified")
+	// The same key under both names: the move leaves the qualified one (it
+	// does not overwrite), and the undo must not delete it.
+	_ = f.st.PutState(ctx, "workflow", qualified, "same", "qualified-same")
+	_ = f.st.PutState(ctx, "workflow", "solo-wf", "same", "bare-same")
 	_ = f.st.PutState(ctx, "workflow", "solo-wf", "k", "bare-wf")
 	_ = f.st.PutState(ctx, "step", "solo-wf/a", "k", "bare-step")
 	// Step rows cannot be written: the workflow row moves, then the step
@@ -1539,11 +1544,18 @@ func testOrgFailedBindUndoesOnlyItsOwnMoves(t *testing.T) {
 		t.Errorf("solo-app was bound anyway: %v", tp)
 	}
 	vs, _ := f.st.ListState(ctx, "workflow", qualified)
-	if len(vs) != 1 || vs[0].Key != "pre" {
-		t.Errorf("the row already under %s: %+v, want only pre, untouched", qualified, vs)
+	got := map[string]string{}
+	for _, v := range vs {
+		got[v.Key] = v.Value
 	}
-	if n := orgStateCount(t, f.st, "workflow", "solo-wf", false) + orgStateCount(t, f.st, "step", "solo-wf/", true); n != 2 {
-		t.Errorf("solo-wf's bare rows after the undo: %d, want 2", n)
+	if len(got) != 2 || got["pre"] != "already-qualified" || got["same"] != "qualified-same" {
+		t.Errorf("the rows already under %s: %v, want pre and same, untouched", qualified, got)
+	}
+	if v, ok, _ := f.st.GetState(ctx, "workflow", "solo-wf", "same"); !ok || v != "bare-same" {
+		t.Errorf("the bare 'same' row after the undo: %q %v, want bare-same", v, ok)
+	}
+	if n := orgStateCount(t, f.st, "workflow", "solo-wf", false) + orgStateCount(t, f.st, "step", "solo-wf/", true); n != 3 {
+		t.Errorf("solo-wf's bare rows after the undo: %d, want 3", n)
 	}
 }
 
@@ -1560,6 +1572,67 @@ func testOrgTenantlessWriteToForeignOrMissingWorkflowIsAlike(t *testing.T) {
 		b := f.do(f.carol, c.method, "/api/workflows/never-existed"+c.sub, map[string]any{})
 		if a.code != b.code || strings.TrimSpace(a.body) != strings.TrimSpace(b.body) {
 			t.Errorf("carol %s %s: another tenant's %d %s / never existed %d %s", c.method, c.sub, a.code, a.body, b.code, b.body)
+		}
+	}
+}
+
+// Two binds of one unbound project to two tenants at the same moment: one
+// wins, and every one of its workflows' state rows ends under the bound
+// names — the loser's undo must not move the winner's rows back.
+func TestOrgConcurrentBindsLeaveTheWinnersStateBound(t *testing.T) {
+	orgOnBothStores(t, testOrgConcurrentBindsLeaveTheWinnersStateBound)
+}
+
+func testOrgConcurrentBindsLeaveTheWinnersStateBound(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	for round := 0; round < 10; round++ {
+		project := fmt.Sprintf("race-%d", round)
+		src, err := f.eng.CreateProject(ctx, project, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wf := fmt.Sprintf("race-wf-%d", round)
+		orgYAML(t, src.Dir, wf+".yaml", orgWF(wf, ""))
+		if err := f.eng.ReloadDefinitions(); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 4; i++ {
+			_ = f.st.PutState(ctx, "workflow", wf, fmt.Sprintf("k%d", i), "v")
+			_ = f.st.PutState(ctx, "step", fmt.Sprintf("%s/s%d", wf, i), "k", "v")
+		}
+		codes := make(chan int, 2)
+		var wg sync.WaitGroup
+		for _, tenant := range []string{orgAcme, orgGlobex} {
+			wg.Add(1)
+			go func(tenant string) {
+				defer wg.Done()
+				req := httptest.NewRequest("POST", "/api/tenants/"+tenant+"/projects", strings.NewReader(`{"project":"`+project+`"}`))
+				req.Header.Set("Content-Type", "application/json")
+				req = orgAs(req, f.root)
+				w := httptest.NewRecorder()
+				f.h.ServeHTTP(w, req)
+				codes <- w.Code
+			}(tenant)
+		}
+		wg.Wait()
+		close(codes)
+		ok, conflict := 0, 0
+		for c := range codes {
+			switch c {
+			case 200:
+				ok++
+			case 409:
+				conflict++
+			}
+		}
+		if ok != 1 || conflict != 1 {
+			t.Fatalf("round %d: %d wins and %d refusals, want exactly one each", round, ok, conflict)
+		}
+		bare := orgStateCount(t, f.st, "workflow", wf, false) + orgStateCount(t, f.st, "step", wf+"/", true)
+		bound := orgStateCount(t, f.st, "workflow", project+"/"+wf, false) + orgStateCount(t, f.st, "step", project+"/"+wf+"/", true)
+		if bare != 0 || bound != 8 {
+			t.Errorf("round %d: the winner's state: bare %d (want 0), bound %d (want 8)", round, bare, bound)
 		}
 	}
 }
