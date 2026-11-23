@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/model"
+	"github.com/muthuishere/wfnexus/apps/api/internal/store"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
 )
 
@@ -174,9 +175,13 @@ func (e *Engine) startChildren(ctx context.Context, parent *model.Run, def *work
 		// A name computed by an earlier step (a router's `run:` printing it)
 		// usually ends in a newline.
 		name = strings.TrimSpace(name)
-		if e.Definitions()[name] == nil {
+		// The target is resolved INSIDE the parent run's tenant (#189): a
+		// workflow of another tenant answers exactly as one not loaded.
+		key := e.ResolveInTenantOf(ctx, parent.Project, name)
+		if key == "" {
 			return nil, fmt.Errorf("start: workflow %q is not loaded", name)
 		}
+		name = key
 		in, err := renderAny(t.Input, data)
 		if err != nil {
 			return nil, fmt.Errorf("start: %s input: %w", name, err)
@@ -438,4 +443,55 @@ func (e *Engine) childCompleted(ctx context.Context, child *model.Run, parentID 
 	if err := e.enqueueConversation(key, parent.Workflow, input); err != nil {
 		log.Printf("engine: workflow.completed for %s: %v", child.ID, err)
 	}
+}
+
+// ResolveInTenantOf resolves a workflow name the way a run of project may
+// name it (#189): only among the workflows of project's own tenant. A
+// qualified name (project/name) is that workflow if its project is in the
+// tenant. A bare name is the workflow registered under it if that one is in
+// the tenant, else the tenant's own project/name of it — so a tenant's
+// "deploy" is its own even when another tenant's loads first. Anything else
+// is "", which a caller answers exactly as "not loaded". A store that cannot
+// name tenants (a worker's) resolves as the definitions do.
+func (e *Engine) ResolveInTenantOf(ctx context.Context, project, name string) string {
+	defs := e.Definitions()
+	ps, ok := e.store.(interface {
+		ProjectTenants(ctx context.Context) (map[string]string, error)
+	})
+	if !ok {
+		if defs[name] == nil {
+			return ""
+		}
+		return name
+	}
+	bound, err := ps.ProjectTenants(ctx)
+	if err != nil {
+		return "" // cannot tell whose it is: nothing resolves
+	}
+	tenantOf := func(p string) string {
+		if t, ok := bound[p]; ok {
+			return t
+		}
+		return store.DefaultTenant
+	}
+	own := tenantOf(project)
+	inTenant := func(d *workflow.Definition) bool {
+		src := d.Source
+		if src == "" {
+			src = "local"
+		}
+		return tenantOf(src) == own
+	}
+	if d := defs[name]; d != nil && inTenant(d) {
+		return name
+	}
+	if strings.Contains(name, "/") {
+		return ""
+	}
+	for _, src := range e.Sources() {
+		if d := defs[src.Name+"/"+name]; d != nil && src.Name != templatesSource && tenantOf(src.Name) == own {
+			return src.Name + "/" + name
+		}
+	}
+	return ""
 }

@@ -38,7 +38,17 @@ func (s *Server) listChannels(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listChannelMessages(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	all, err := s.eng.ChannelMessages(r.Context(), q.Get("channel"), q.Get("run"), limit)
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	// The tenant filter comes before the limit (#189): a confined caller
+	// reads the widest page the store gives (500) and keeps `limit` of its
+	// own.
+	fetch := limit
+	if _, confined := s.callerTenant(r); confined {
+		fetch = 500
+	}
+	all, err := s.eng.ChannelMessages(r.Context(), q.Get("channel"), q.Get("run"), fetch)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
@@ -54,7 +64,7 @@ func (s *Server) listChannelMessages(w http.ResponseWriter, r *http.Request) {
 				project = run.Project
 			}
 		}
-		if s.tenantVisible(r, project) {
+		if len(msgs) < limit && s.tenantVisible(r, project) {
 			msgs = append(msgs, m)
 		}
 	}

@@ -322,6 +322,10 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusConflict, err)
 				return
 			}
+			if errors.Is(err, engine.ErrRunRefused) {
+				writeErr(w, http.StatusForbidden, err)
+				return
+			}
 			writeErr(w, 400, err)
 			return
 		}

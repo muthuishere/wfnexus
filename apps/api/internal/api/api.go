@@ -1013,6 +1013,10 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, fmt.Errorf("%v — wait for it, or start anyway with --force", err))
 		return
 	}
+	if errors.Is(err, engine.ErrRunRefused) {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err)
 		return
@@ -1201,9 +1205,15 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, fmt.Errorf("reading the child runs of run %s: %w", id, err))
 		return
 	}
-	if children == nil {
-		children = []*store.Run{}
+	// A child in another tenant is not shown (#189): the engine never
+	// starts one, and a run from before that rule says nothing of it.
+	visible := []*store.Run{}
+	for _, c := range children {
+		if s.tenantVisible(r, c.Project) {
+			visible = append(visible, c)
+		}
 	}
+	children = visible
 	writeJSON(w, 200, map[string]any{"run": run, "steps": steps, "artifacts": arts, "definition": def, "children": children})
 }
 
@@ -1247,6 +1257,9 @@ func (s *Server) runEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(200)
 
 	send := func(ev *store.Event) {
+		if !s.eventVisible(r, ev) {
+			return
+		}
 		b, _ := json.Marshal(ev)
 		fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, ev.Kind, b)
 		flusher.Flush()
@@ -1473,7 +1486,11 @@ func (s *Server) retry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.eng.Retry(r.Context(), id, b.StepID); err != nil {
-		writeErr(w, 400, err)
+		code := 400
+		if errors.Is(err, engine.ErrRunRefused) {
+			code = http.StatusForbidden
+		}
+		writeErr(w, code, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

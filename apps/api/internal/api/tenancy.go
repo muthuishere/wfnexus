@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -541,4 +542,24 @@ func (s *Server) tenantGuarded(ctx context.Context, tenant string) bool {
 		}
 	}
 	return false
+}
+
+// eventVisible: a run.child event names the run it started; one in a tenant
+// the caller cannot see is left out of the stream (#189).
+func (s *Server) eventVisible(r *http.Request, ev *store.Event) bool {
+	if ev.Kind != "run.child" {
+		return true
+	}
+	var p struct {
+		RunID string `json:"runId"`
+	}
+	if json.Unmarshal(ev.Payload, &p) != nil {
+		return false
+	}
+	id, err := uuid.Parse(p.RunID)
+	if err != nil {
+		return false
+	}
+	child, err := s.store.GetRun(r.Context(), id)
+	return err == nil && s.tenantVisible(r, child.Project)
 }

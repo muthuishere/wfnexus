@@ -224,7 +224,9 @@ tasks:
     # Point TEST_DATABASE_URL at a Postgres server, or run `task infra:up`.
     env:
       WFX_TEST_REQUIRE_DEPS: "1"
-    cmds: [go test ./internal/... ./cmd/...]
+    # The organization suite runs on Postgres AND SQLite; the api package
+    # takes longer than go test's default 10 minutes on a busy machine.
+    cmds: [go test -timeout 30m ./internal/... ./cmd/...]
   agentadapter:test:
     desc: The public agent-CLI adapter module (agentadapter/), race detector on
     dir: agentadapter
@@ -266,7 +268,7 @@ tasks:
       - >-
         env -u OPENROUTER_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_API_KEY
         -u GEMINI_API_KEY -u GROQ_API_KEY -u DEEPSEEK_API_KEY -u MISTRAL_API_KEY
-        go test ./internal/... ./cmd/...
+        go test -timeout 30m ./internal/... ./cmd/...
 
   test:race:
     desc: The concurrency paths — the planner and the scheduler run steps in parallel

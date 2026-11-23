@@ -217,11 +217,51 @@ func orgBuildReset(t *testing.T, db *sql.DB) string {
 	return b.String()
 }
 
-// orgStore opens the package's Postgres database with every table emptied, so
+// orgStoreKind is the store the organization tests run on: "pg" or
+// "sqlite". Production runs on SQLite (one instance, WAL), development and
+// the shared deployments on Postgres, so every TestOrg* runs on both
+// (orgOnBothStores) under subtests named "pg/…" and "sqlite/…".
+var orgStoreKind = "pg"
+
+// orgOnBothStores runs test once on each store.
+func orgOnBothStores(t *testing.T, test func(t *testing.T)) {
+	for _, kind := range []string{"pg", "sqlite"} {
+		t.Run(kind, func(t *testing.T) {
+			prev := orgStoreKind
+			orgStoreKind = kind
+			defer func() { orgStoreKind = prev }()
+			test(t)
+		})
+	}
+}
+
+// orgSQL adapts a test's own SQL to the store under test: placeholders.
+func orgSQL(q string) string {
+	if orgStoreKind == "pg" {
+		return strings.ReplaceAll(q, "?", "$1")
+	}
+	return q
+}
+
+// orgStore opens the store the test runs on with every table emptied, so
 // each fixture starts from nothing and a case that (wrongly, today) mutates
-// another tenant's data cannot leak into the next case.
+// another tenant's data cannot leak into the next case. SQLite: a fresh
+// file, migrated the way the server migrates one. Postgres: the package's
+// own database, reset.
 func orgStore(t *testing.T) *store.Store {
 	t.Helper()
+	if orgStoreKind == "sqlite" {
+		path := filepath.Join(t.TempDir(), "wfnexus.db")
+		if err := store.Migrate("sqlite", path); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		st, err := store.Open(context.Background(), "sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(st.Close)
+		return st
+	}
 	dsn, err := pgtest.DSN()
 	if err != nil {
 		pgtest.Unavailable(t, fmt.Errorf("%w — point TEST_DATABASE_URL at a Postgres server", err))
@@ -846,6 +886,11 @@ func (f *orgFixture) witness() map[string]string {
 		"/api/conversations",
 	} {
 		r := f.do(f.root, "GET", p, nil)
+		// A read the per-request deadline cut short (a loaded machine) says
+		// nothing about globex's data: read it again.
+		for i := 0; i < 3 && strings.Contains(r.body, "context deadline exceeded"); i++ {
+			r = f.do(f.root, "GET", p, nil)
+		}
 		out[p] = fmt.Sprintf("%d %s", r.code, r.body)
 	}
 	if bs, err := f.st.ListBundles(context.Background(), store.BundleFilter{Project: orgGlobexP}); err == nil {
@@ -992,7 +1037,9 @@ func (f *orgFixture) tenantProjects(t *testing.T, tenant string) []string {
 // tenant B: 404, every route group. Two attackers from acme: alice (org-admin,
 // no member rows) and mallory (a member who is admin of an acme project — an
 // "admin anywhere" — and holds leftover grants on globex's items).
-func TestOrgOtherTenantIsNotFound(t *testing.T) {
+func TestOrgOtherTenantIsNotFound(t *testing.T) { orgOnBothStores(t, testOrgOtherTenantIsNotFound) }
+
+func testOrgOtherTenantIsNotFound(t *testing.T) {
 	attackers := map[string]func(*orgFixture) *orgUser{
 		"alice":   func(f *orgFixture) *orgUser { return f.alice },
 		"mallory": func(f *orgFixture) *orgUser { return f.mallory },
@@ -1026,6 +1073,10 @@ func TestOrgOtherTenantIsNotFound(t *testing.T) {
 // The bare short name `deploy` belongs to globex (its source loaded first).
 // alice asking for `deploy` must get acme's, or 404 — never globex's.
 func TestOrgSharedShortNameResolvesInsideTheTenant(t *testing.T) {
+	orgOnBothStores(t, testOrgSharedShortNameResolvesInsideTheTenant)
+}
+
+func testOrgSharedShortNameResolvesInsideTheTenant(t *testing.T) {
 	f := newOrgFixture(t, "")
 	res := f.do(f.alice, "GET", "/api/workflows/"+orgShared, nil)
 	if strings.Contains(res.body, "globex-deploy") || strings.Contains(res.body, orgGlobexP) {
@@ -1055,6 +1106,10 @@ func runsOfProject(t *testing.T, st *store.Store, project string) int {
 
 // Metrics count only the caller's tenant: acme has 1 run, globex 3.
 func TestOrgMetricsCountOnlyTheTenant(t *testing.T) {
+	orgOnBothStores(t, testOrgMetricsCountOnlyTheTenant)
+}
+
+func testOrgMetricsCountOnlyTheTenant(t *testing.T) {
 	f := newOrgFixture(t, "")
 	res := f.do(f.alice, "GET", "/api/metrics", nil)
 	var m store.Metrics
@@ -1068,7 +1123,9 @@ func TestOrgMetricsCountOnlyTheTenant(t *testing.T) {
 
 // Positive controls: alice sees and acts on her own tenant's things according
 // to her org role, with no member rows at all.
-func TestOrgAdminActsOnHerOwnTenant(t *testing.T) {
+func TestOrgAdminActsOnHerOwnTenant(t *testing.T) { orgOnBothStores(t, testOrgAdminActsOnHerOwnTenant) }
+
+func testOrgAdminActsOnHerOwnTenant(t *testing.T) {
 	orgAdminActsOnHerOwnTenant(t, newOrgFixture(t, ""))
 }
 
@@ -1108,6 +1165,10 @@ func orgAdminActsOnHerOwnTenant(t *testing.T, f *orgFixture) {
 // An org member may create a project; it is bound to her tenant. Two tenants
 // may each create a project with the same short name, and each sees it short.
 func TestOrgMembersCreateProjectsInTheirTenant(t *testing.T) {
+	orgOnBothStores(t, testOrgMembersCreateProjectsInTheirTenant)
+}
+
+func testOrgMembersCreateProjectsInTheirTenant(t *testing.T) {
 	f := newOrgFixture(t, "")
 	for _, c := range orgCases() {
 		if c.kind != createBound {
@@ -1158,6 +1219,10 @@ func TestOrgMembersCreateProjectsInTheirTenant(t *testing.T) {
 // an install that HAS organizations is an open question #189 does not settle.
 // These pass on main and must keep passing.
 func TestOrgNoTenantSeesWhatItSeesToday(t *testing.T) {
+	orgOnBothStores(t, testOrgNoTenantSeesWhatItSeesToday)
+}
+
+func testOrgNoTenantSeesWhatItSeesToday(t *testing.T) {
 	f := newOrgFixture(t, "")
 	if r := f.do(f.carol, "GET", "/api/projects", nil); !strings.Contains(r.body, `"`+orgSoloP+`"`) {
 		t.Errorf("carol (no tenant) no longer lists the unbound project: %d %.300s", r.code, r.body)
@@ -1273,6 +1338,10 @@ func orgAccepted(q orgGuardReq, r orgRes) bool {
 // files on a shared runner: refused on save AND on every path that starts or
 // simulates a run.
 func TestOrgGuardedPolicyRefusesShellAndFileWrites(t *testing.T) {
+	orgOnBothStores(t, testOrgGuardedPolicyRefusesShellAndFileWrites)
+}
+
+func testOrgGuardedPolicyRefusesShellAndFileWrites(t *testing.T) {
 	f := newOrgFixture(t, orgGuarded)
 	for _, who := range []*orgUser{f.alice, f.mallory} {
 		for _, q := range orgGuardReqs() {
@@ -1315,6 +1384,10 @@ func TestOrgGuardedPolicyRefusesShellAndFileWrites(t *testing.T) {
 // The control for the guard test: without the policy, the superadmin can do
 // every one of those things today. Passes on main.
 func TestOrgGuardTargetsWorkWithoutThePolicy(t *testing.T) {
+	orgOnBothStores(t, testOrgGuardTargetsWorkWithoutThePolicy)
+}
+
+func testOrgGuardTargetsWorkWithoutThePolicy(t *testing.T) {
 	f := newOrgFixture(t, "")
 	for _, q := range orgGuardReqs() {
 		if r := f.do(f.root, q.method, q.path, q.body); !orgAccepted(q, r) {
@@ -1343,6 +1416,10 @@ func (f *orgFixture) orgSoloAdminSavesShell(t *testing.T) {
 // Without the policy (but through the same strict config loader), today's
 // behaviour for a tenantless admin. Passes on main.
 func TestOrgGuardDoesNotTouchTenantlessUsers(t *testing.T) {
+	orgOnBothStores(t, testOrgGuardDoesNotTouchTenantlessUsers)
+}
+
+func testOrgGuardDoesNotTouchTenantlessUsers(t *testing.T) {
 	f := newOrgFixture(t, "mode: local\n")
 	f.orgSoloAdminSavesShell(t)
 }

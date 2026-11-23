@@ -476,6 +476,10 @@ func (s *Server) svcStartRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, err)
 		return
 	}
+	if errors.Is(err, engine.ErrRunRefused) {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err)
 		return
