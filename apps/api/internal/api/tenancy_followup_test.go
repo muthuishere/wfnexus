@@ -1455,3 +1455,111 @@ func testOrgAdminDeletesHerWorkflowAndItsState(t *testing.T) {
 		t.Errorf("globex's workflow went too")
 	}
 }
+
+// ---- re-binding moves nobody else's state ----
+
+func orgStateCount(t *testing.T, st *store.Store, scope, name string, prefix bool) int {
+	t.Helper()
+	var vs []store.StateVar
+	var err error
+	if prefix {
+		vs, err = st.ListStateByPrefix(context.Background(), scope, name)
+	} else {
+		vs, err = st.ListState(context.Background(), scope, name)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(vs)
+}
+
+// Binding acme's bound project to globex is refused (409) and moves none of
+// acme's state; binding it to acme again changes nothing.
+func TestOrgRebindMovesNoState(t *testing.T) { orgOnBothStores(t, testOrgRebindMovesNoState) }
+
+func testOrgRebindMovesNoState(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	key := orgAcmeP + "/" + orgAcmeW
+	_ = f.st.PutState(ctx, "workflow", key, "k", "acme-bound")
+	_ = f.st.PutState(ctx, "step", key+"/a", "k", "acme-bound-step")
+	counts := func() (int, int) {
+		return orgStateCount(t, f.st, "workflow", key, false) + orgStateCount(t, f.st, "step", key+"/", true),
+			orgStateCount(t, f.st, "workflow", orgAcmeW, false) + orgStateCount(t, f.st, "step", orgAcmeW+"/", true)
+	}
+	// (The fixture also holds a bare row of acme-only from before its
+	// project was bound; it must stay exactly as it is too.)
+	q0, bare0 := counts()
+	check := func(what string) {
+		t.Helper()
+		if q, bare := counts(); q != q0 || bare != bare0 {
+			t.Errorf("%s: acme's state qualified %d (was %d), bare %d (was %d)", what, q, q0, bare, bare0)
+		}
+	}
+	if r := f.do(f.root, "POST", "/api/tenants/"+orgGlobex+"/projects", map[string]any{"project": orgAcmeP}); r.code != 409 {
+		t.Errorf("binding acme's project to globex: got %d, want 409: %.200s", r.code, r.body)
+	}
+	check("after a refused re-bind to another tenant")
+	if r := f.do(f.root, "POST", "/api/tenants/"+orgAcme+"/projects", map[string]any{"project": orgAcmeP}); r.code != 200 {
+		t.Errorf("binding acme's project to acme again: got %d, want 200: %.200s", r.code, r.body)
+	}
+	check("after a re-bind to the same tenant")
+}
+
+// A failure part way through moving a project's state undoes exactly what
+// this request moved: a row that was already under the bound name before is
+// left there.
+func TestOrgFailedBindUndoesOnlyItsOwnMoves(t *testing.T) {
+	orgOnBothStores(t, testOrgFailedBindUndoesOnlyItsOwnMoves)
+}
+
+func testOrgFailedBindUndoesOnlyItsOwnMoves(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	qualified := orgSoloP + "/solo-wf"
+	_ = f.st.PutState(ctx, "workflow", qualified, "pre", "already-qualified")
+	_ = f.st.PutState(ctx, "workflow", "solo-wf", "k", "bare-wf")
+	_ = f.st.PutState(ctx, "step", "solo-wf/a", "k", "bare-step")
+	// Step rows cannot be written: the workflow row moves, then the step
+	// row fails.
+	if orgStoreKind == "pg" {
+		execSQL(t, f.st, "CREATE FUNCTION refuse_step() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.scope = 'step' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$")
+		execSQL(t, f.st, "CREATE TRIGGER refuse_step BEFORE INSERT ON state_vars FOR EACH ROW EXECUTE FUNCTION refuse_step()")
+		t.Cleanup(func() {
+			_, _ = f.st.DB().Exec("DROP TRIGGER IF EXISTS refuse_step ON state_vars")
+			_, _ = f.st.DB().Exec("DROP FUNCTION IF EXISTS refuse_step()")
+		})
+	} else {
+		execSQL(t, f.st, "CREATE TRIGGER refuse_step BEFORE INSERT ON state_vars WHEN NEW.scope = 'step' BEGIN SELECT RAISE(ABORT, 'refused'); END")
+	}
+	if r := f.do(f.root, "POST", "/api/tenants/"+orgAcme+"/projects", map[string]any{"project": orgSoloP}); r.code/100 == 2 {
+		t.Fatalf("the binding went through: %d %.200s", r.code, r.body)
+	}
+	if tp := f.tenantProjects(t, orgAcme); strings.Contains(strings.Join(tp, ","), orgSoloP) {
+		t.Errorf("solo-app was bound anyway: %v", tp)
+	}
+	vs, _ := f.st.ListState(ctx, "workflow", qualified)
+	if len(vs) != 1 || vs[0].Key != "pre" {
+		t.Errorf("the row already under %s: %+v, want only pre, untouched", qualified, vs)
+	}
+	if n := orgStateCount(t, f.st, "workflow", "solo-wf", false) + orgStateCount(t, f.st, "step", "solo-wf/", true); n != 2 {
+		t.Errorf("solo-wf's bare rows after the undo: %d, want 2", n)
+	}
+}
+
+// A person in no organization and with no role writing to a workflow gets
+// the same answer for one of another tenant and one that never existed.
+func TestOrgTenantlessWriteToForeignOrMissingWorkflowIsAlike(t *testing.T) {
+	orgOnBothStores(t, testOrgTenantlessWriteToForeignOrMissingWorkflowIsAlike)
+}
+
+func testOrgTenantlessWriteToForeignOrMissingWorkflowIsAlike(t *testing.T) {
+	f := newOrgFixture(t, "")
+	for _, c := range []struct{ method, sub string }{{"DELETE", ""}, {"POST", "/runs"}, {"POST", "/dryrun"}, {"DELETE", "/memory"}} {
+		a := f.do(f.carol, c.method, "/api/workflows/"+orgGlobexW+c.sub, map[string]any{})
+		b := f.do(f.carol, c.method, "/api/workflows/never-existed"+c.sub, map[string]any{})
+		if a.code != b.code || strings.TrimSpace(a.body) != strings.TrimSpace(b.body) {
+			t.Errorf("carol %s %s: another tenant's %d %s / never existed %d %s", c.method, c.sub, a.code, a.body, b.code, b.body)
+		}
+	}
+}
