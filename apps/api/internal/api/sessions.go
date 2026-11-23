@@ -119,21 +119,29 @@ func (s *Server) userSubject(ctx context.Context, u *store.User, t *store.UserTo
 	if err != nil {
 		return nil, err
 	}
+	// The provider the person is bound to decides what they are (ADR 0035),
+	// so it is read whenever it can matter: on an install with an
+	// organization provider, and for anyone with an organization binding.
+	// A provider this server no longer has is a refusal, never "unscoped".
+	org, err := s.orgProviderOf(ctx, u, tenant != "")
+	if err != nil {
+		return nil, err
+	}
 	switch {
+	case u.Role == RoleSuperadmin && org:
+		// The operator never signs in through an organization's identity
+		// provider; a session from before that rule is refused too.
+		return nil, errOrgSuperadmin
 	case u.Role == RoleSuperadmin:
 		// A superadmin is the operator, across every tenant, whatever a
 		// binding made before they were promoted says (ADR 0035).
 		tenant, orgRole = "", ""
-	case tenant == "":
+	case tenant == "" && org:
 		// A person who signs in through an organization provider must be
 		// in an organization. With no row (an operator moved them out, or
 		// the provider gained orgClaim after they signed in) they are
 		// refused rather than served unscoped; signing in again binds them.
-		if org, err := s.orgProviderOf(ctx, u); err != nil {
-			return nil, err
-		} else if org {
-			return nil, errOrgUnbound
-		}
+		return nil, errOrgUnbound
 	}
 	return &Subject{Kind: SubjectUser, Name: u.Name, Role: u.Role, Project: project, User: u, SessionID: t.ID,
 		Tenant: tenant, OrgRole: orgRole}, nil

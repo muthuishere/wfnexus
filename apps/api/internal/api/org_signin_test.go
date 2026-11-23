@@ -37,6 +37,9 @@ func orgConfig(op *mockOP, edit func(p *config.AuthProvider)) config.Auth {
 	a.Providers[0].RoleClaim = "roles"
 	a.Providers[0].RoleMap = map[string]string{"Org.Admin": config.OrgRoleAdmin, "Org.Reader": config.OrgRoleMember}
 	a.Providers[0].AutoCreateOrg = true
+	// autoCreateOrg needs allowedOrgs: every organization these tests sign
+	// in with (a case that tests allowedOrgs itself replaces the list).
+	a.Providers[0].AllowedOrgs = []string{"acme", "globex", "Acme Corp", store.DefaultTenant, acmeID, strings.Repeat("a", 300)}
 	if edit != nil {
 		edit(&a.Providers[0])
 	}
@@ -82,6 +85,9 @@ func TestOrgSignIn(t *testing.T) {
 			want:  303, tenant: acmeID, role: config.OrgRoleMember},
 		{name: "no role claim is member",
 			first: map[string]any{"tid": "acme"},
+			want:  303, tenant: acmeID, role: config.OrgRoleMember},
+		{name: "roleMap keys match exactly, case and all",
+			first: map[string]any{"tid": "acme", "roles": []any{"org.admin", "ORG.ADMIN"}},
 			want:  303, tenant: acmeID, role: config.OrgRoleMember},
 		{name: "any mapped admin value wins",
 			first: map[string]any{"tid": "acme", "roles": []any{"Org.Reader", "Org.Admin"}},
@@ -303,6 +309,8 @@ func TestOrgConfigValidation(t *testing.T) {
 		{"allowedOrgs", config.AuthProvider{Type: "oidc", OrgClaim: "tid", AllowedOrgs: []string{"acme"}}, true},
 		{"allowedOrgs without orgClaim", config.AuthProvider{Type: "oidc", AllowedOrgs: []string{"acme"}}, false},
 		{"allowedOrgs with an empty value", config.AuthProvider{Type: "oidc", OrgClaim: "tid", AllowedOrgs: []string{""}}, false},
+		{"autoCreateOrg without allowedOrgs", config.AuthProvider{Type: "oidc", OrgClaim: "tid", AutoCreateOrg: true}, false},
+		{"autoCreateOrg with allowedOrgs", config.AuthProvider{Type: "oidc", OrgClaim: "tid", AutoCreateOrg: true, AllowedOrgs: []string{"acme"}}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := c.p
@@ -349,7 +357,7 @@ func TestOrgSignInOfAnExistingAccount(t *testing.T) {
 		tenant     string
 		role       string
 	}{
-		{"an existing superadmin is not bound", true, "", RoleSuperadmin},
+		{"an existing superadmin is refused, not bound", true, "", RoleSuperadmin},
 		{"an existing ordinary account is bound", false, acmeID, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -371,6 +379,21 @@ func TestOrgSignInOfAnExistingAccount(t *testing.T) {
 			}
 			idClaims(op, map[string]any{"tid": "acme", "roles": "Org.Admin"})
 			w, _ := oauthFlow(t, h, "sso", nil)
+			if c.superadmin {
+				// An organization's identity provider never signs in the
+				// operator (ADR 0035): refused, no session, no binding,
+				// no tenant.
+				if w.Code != 401 || oauthSession(w) != "" {
+					t.Fatalf("a superadmin signed in through an org provider: %d %s", w.Code, w.Body)
+				}
+				if tn, _, _ := st.UserTenant(ctx, u.ID); tn != "" {
+					t.Fatalf("the refused superadmin was bound to %q", tn)
+				}
+				if _, err := st.GetTenant(ctx, acmeID); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("a superadmin's refused sign-in created a tenant: %v", err)
+				}
+				return
+			}
 			if w.Code != 303 {
 				t.Fatalf("sign-in: %d %s", w.Code, w.Body)
 			}
@@ -471,17 +494,35 @@ func TestOrgPersonSigningInAgainIsBound(t *testing.T) {
 	}
 }
 
-// A person promoted to superadmin after being bound is unscoped from then on,
-// whatever the row says.
-func TestASuperadminIsUnscopedWhateverTheRowSays(t *testing.T) {
+// A person promoted to superadmin while they sign in through an
+// organization provider is refused from then on: the operator never signs in
+// through an organization's identity provider (ADR 0035), and a session from
+// before the promotion is not served either, scoped or unscoped.
+func TestASuperadminThroughAnOrgProviderIsRefused(t *testing.T) {
 	withOrgScoping(t)
 	h, st, w, u := orgSignedIn(t)
 	if err := st.SetUserRole(context.Background(), u.Name, RoleSuperadmin); err != nil {
 		t.Fatal(err)
 	}
-	who := whoami(t, h, w)
-	if who["role"] != RoleSuperadmin || who["tenant"] != "" || who["orgRole"] != "" {
-		t.Fatalf("whoami: %v", who)
+	if r := withCookie(h, "GET", "/api/whoami", oauthSession(w), nil); r.Code != 401 {
+		t.Fatalf("a superadmin's org-provider session was served: %d %s", r.Code, r.Body)
+	}
+}
+
+// A provider a person is bound to that is no longer configured — renamed or
+// removed — is a refusal, never an unscoped session: with a binding, and
+// without one.
+func TestOrgPersonOfAnUnknownProviderIsRefused(t *testing.T) {
+	withOrgScoping(t)
+	for _, unbind := range []bool{false, true} {
+		h, st, w, _ := orgSignedIn(t)
+		execSQL(t, st, "UPDATE users SET auth_provider='sso-renamed' WHERE auth_provider='sso'")
+		if unbind {
+			execSQL(t, st, "DELETE FROM user_tenants")
+		}
+		if r := withCookie(h, "GET", "/api/whoami", oauthSession(w), nil); r.Code != 401 {
+			t.Fatalf("unbound=%v: a person of a provider no longer configured was served: %d %s", unbind, r.Code, r.Body)
+		}
 	}
 }
 

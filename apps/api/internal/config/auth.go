@@ -130,6 +130,12 @@ func (p *AuthProvider) NormalizeOrg() error {
 			return errors.New("allowedOrgs lists an empty value")
 		}
 	}
+	// A tenant made on first sign-in for ANY organization the provider names
+	// would let whoever runs a tenant at that provider create one here: an
+	// operator who turns autoCreateOrg on says which organizations.
+	if p.AutoCreateOrg && len(p.AllowedOrgs) == 0 {
+		return errors.New("autoCreateOrg needs allowedOrgs: list the organizations that may be created on first sign-in")
+	}
 	if len(p.RoleMap) > 0 && p.RoleClaim == "" {
 		return errors.New("roleMap needs roleClaim")
 	}
