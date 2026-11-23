@@ -1522,6 +1522,14 @@ func gitRev(ctx context.Context, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// StateMove is one state row RekeyBoundState moved: what it was, where it
+// went, and whether it wrote the destination (a key already present there is
+// not overwritten). UndoStateMoves takes back exactly these.
+type StateMove struct {
+	Scope, From, To, Key, Value string
+	WroteTo                     bool
+}
+
 // RekeyBoundState moves a project's workflows' state from the bare names it
 // is kept under while the project is unbound to the qualified names
 // (project/name) StateWorkflow reads once it is bound (#189). It is run
@@ -1531,34 +1539,32 @@ func gitRev(ctx context.Context, dir string) string {
 // the default tenant's, would be readable by a person in no organization
 // who owns a workflow of the same name. A bare name another project's
 // workflow shares is not this project's alone, and is left. A key already
-// present under the new name is not overwritten.
-func (e *Engine) RekeyBoundState(ctx context.Context, project string) error {
-	return e.moveProjectState(ctx, project, true)
-}
-
-// UnrekeyState is RekeyBoundState undone: a binding that failed after the
-// state moved puts it back under the bare names an unbound project reads.
-func (e *Engine) UnrekeyState(ctx context.Context, project string) error {
-	return e.moveProjectState(ctx, project, false)
-}
-
-func (e *Engine) moveProjectState(ctx context.Context, project string, toBound bool) error {
+// present under the new name is not overwritten. It returns every row it
+// moved, also when it fails part way, so a caller can undo exactly those.
+func (e *Engine) RekeyBoundState(ctx context.Context, project string) ([]StateMove, error) {
+	var moves []StateMove
 	if e.store == nil {
-		return nil
+		return nil, nil
 	}
 	move := func(scope string, vars []model.StateVar, from, to string) error {
 		for _, v := range vars {
 			name := to + strings.TrimPrefix(v.ScopeName, from)
+			m := StateMove{Scope: scope, From: v.ScopeName, To: name, Key: v.Key, Value: v.Value}
 			if _, ok, err := e.store.GetState(ctx, scope, name, v.Key); err != nil {
 				return err
 			} else if !ok {
 				if err := e.store.PutState(ctx, scope, name, v.Key, v.Value); err != nil {
 					return err
 				}
+				m.WroteTo = true
 			}
 			if err := e.store.DeleteState(ctx, scope, v.ScopeName, v.Key); err != nil {
+				if m.WroteTo {
+					_ = e.store.DeleteState(ctx, scope, name, v.Key)
+				}
 				return err
 			}
+			moves = append(moves, m)
 		}
 		return nil
 	}
@@ -1577,23 +1583,43 @@ func (e *Engine) moveProjectState(ctx context.Context, project string, toBound b
 			continue
 		}
 		from, to := k, project+"/"+k
-		if !toBound {
-			from, to = to, from
-		}
 		wf, err := e.store.ListState(ctx, model.StateScopeWorkflow, from)
 		if err != nil {
-			return err
+			return moves, err
 		}
 		if err := move(model.StateScopeWorkflow, wf, from, to); err != nil {
-			return err
+			return moves, err
 		}
 		steps, err := e.store.ListStateByPrefix(ctx, model.StateScopeStep, from+"/")
 		if err != nil {
-			return err
+			return moves, err
 		}
 		if err := move(model.StateScopeStep, steps, from+"/", to+"/"); err != nil {
-			return err
+			return moves, err
 		}
 	}
-	return nil
+	return moves, nil
+}
+
+// UndoStateMoves takes back exactly the moves RekeyBoundState returned, last
+// first: each row is put back where it was, and a destination it wrote is
+// removed. Nothing else is touched.
+func (e *Engine) UndoStateMoves(ctx context.Context, moves []StateMove) error {
+	if e.store == nil {
+		return nil
+	}
+	var first error
+	for i := len(moves) - 1; i >= 0; i-- {
+		m := moves[i]
+		if err := e.store.PutState(ctx, m.Scope, m.From, m.Key, m.Value); err != nil && first == nil {
+			first = err
+			continue
+		}
+		if m.WroteTo {
+			if err := e.store.DeleteState(ctx, m.Scope, m.To, m.Key); err != nil && first == nil {
+				first = err
+			}
+		}
+	}
+	return first
 }

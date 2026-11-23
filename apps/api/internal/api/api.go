@@ -145,7 +145,7 @@ func New(eng *engine.Engine, st *store.Store, bl blob.Store, addr, uiDir string,
 	if st != nil {
 		if bound, err := st.ProjectTenants(context.Background()); err == nil {
 			for p := range bound {
-				if err := eng.RekeyBoundState(context.Background(), p); err != nil {
+				if _, err := eng.RekeyBoundState(context.Background(), p); err != nil {
 					log.Printf("state: moving the state of %s to its bound keys: %v", p, err)
 				}
 			}

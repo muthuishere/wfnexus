@@ -183,6 +183,14 @@ func (s *Server) tenantGate(r *http.Request) bool {
 		if method == http.MethodPut && sub == "" && q.Get("project") != "" {
 			return true
 		}
+		// A write to a workflow that does not exist — other than a save,
+		// which creates one — is a 404 on an install with tenants, as one
+		// of another tenant's is: a person without a role must not tell
+		// the two apart by a 404 against a 403 (#189).
+		write := method != http.MethodGet && method != http.MethodHead
+		if write && !(method == http.MethodPut && sub == "") && s.eng.Definitions()[name] == nil && s.installHasTenants(r.Context()) {
+			return false
+		}
 		return s.tenantVisible(r, s.eng.ProjectFor(name))
 	case at("/api/templates/"):
 		def, err := s.eng.Template(name)

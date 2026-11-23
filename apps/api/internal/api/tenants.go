@@ -151,26 +151,38 @@ func (s *Server) bindTenantProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errors.New("project is required"))
 		return
 	}
+	// Already bound: to this tenant it is a no-op that moves nothing; to
+	// another it is refused before anything moves (#189).
+	switch cur, err := s.store.ProjectTenant(r.Context(), b.Project); {
+	case err != nil:
+		writeErr(w, 500, err)
+		return
+	case cur == t:
+		writeJSON(w, 200, map[string]any{"tenant": t, "project": b.Project})
+		return
+	case cur != store.DefaultTenant:
+		writeErr(w, 409, store.ErrProjectBound)
+		return
+	}
 	// The project's workflows keep their state under their qualified names
-	// once it is bound (#189): the state moves FIRST, and a binding whose
-	// state could not move is refused, so no bare row of a bound project —
-	// read as the default tenant's — is left behind. A binding that then
-	// fails puts the state back.
-	if rerr := s.eng.RekeyBoundState(r.Context(), b.Project); rerr != nil {
-		log.Printf("tenants: moving the state of %s to its bound keys: %v", b.Project, rerr)
-		if uerr := s.eng.UnrekeyState(context.WithoutCancel(r.Context()), b.Project); uerr != nil {
+	// once it is bound: the state moves FIRST, and a binding whose state
+	// could not move is refused, so no bare row of a bound project — read as
+	// the default tenant's — is left behind. Whatever fails afterwards undoes
+	// exactly the rows THIS request moved, and nothing else.
+	moves, rerr := s.eng.RekeyBoundState(r.Context(), b.Project)
+	undo := func() {
+		if uerr := s.eng.UndoStateMoves(context.WithoutCancel(r.Context()), moves); uerr != nil {
 			log.Printf("tenants: putting the state of %s back: %v", b.Project, uerr)
 		}
+	}
+	if rerr != nil {
+		log.Printf("tenants: moving the state of %s to its bound keys: %v", b.Project, rerr)
+		undo()
 		writeErr(w, 500, errors.New("the project's state could not be moved; it is not bound"))
 		return
 	}
-	err := s.store.BindProject(r.Context(), t, b.Project)
-	if err != nil {
-		if uerr := s.eng.UnrekeyState(context.WithoutCancel(r.Context()), b.Project); uerr != nil {
-			log.Printf("tenants: putting the state of %s back: %v", b.Project, uerr)
-		}
-	}
-	if err != nil {
+	if err := s.store.BindProject(r.Context(), t, b.Project); err != nil {
+		undo()
 		if errors.Is(err, store.ErrProjectBound) {
 			writeErr(w, 409, err)
 			return
