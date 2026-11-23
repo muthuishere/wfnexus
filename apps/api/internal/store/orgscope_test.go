@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,6 +143,43 @@ func TestTenantConfinedRunListingAndMetrics(t *testing.T) {
 		}
 		if all.Runs.Total < 4 || all.Workers.Total < 1 {
 			t.Errorf("every tenant's metrics: total %d, workers %d", all.Runs.Total, all.Workers.Total)
+		}
+	})
+}
+
+// A step-state prefix is matched exactly and case-sensitively on both
+// stores: % and _ are characters, not wildcards, and case matters (#189).
+func TestListStateByPrefixIsExact(t *testing.T) {
+	bothDialects(t, func(t *testing.T, st *Store) {
+		ctx := context.Background()
+		sfx := uuid.NewString()[:8]
+		own := "pfx-" + sfx + "/wf"
+		other := "PFX-" + sfx + "/wf"
+		for _, n := range []string{own + "/a", own + "/b", other + "/a", "pfx_" + sfx + "/wf/a"} {
+			if err := st.PutState(ctx, "step", n, "k", n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := st.ListStateByPrefix(ctx, "step", own+"/")
+		if err != nil || len(got) != 2 {
+			t.Fatalf("exact prefix: %d rows %v, want 2", len(got), err)
+		}
+		for _, p := range []string{"%", "_", "pfx-" + sfx + "%", "pfx_" + sfx + "/", "PFX-" + sfx + "/wf/a", strings.ToUpper(own) + "/x"} {
+			got, err := st.ListStateByPrefix(ctx, "step", p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range got {
+				if !strings.HasPrefix(v.ScopeName, p) {
+					t.Errorf("prefix %q matched %q", p, v.ScopeName)
+				}
+			}
+		}
+		if got, _ := st.ListStateByPrefix(ctx, "step", "%"); len(got) != 0 {
+			t.Errorf(`prefix "%%" matched %d rows`, len(got))
+		}
+		if got, _ := st.ListStateByPrefix(ctx, "step", "PFX-"+sfx+"/wf/"); len(got) != 1 {
+			t.Errorf("the upper-case workflow's own prefix: %d rows, want 1", len(got))
 		}
 	})
 }

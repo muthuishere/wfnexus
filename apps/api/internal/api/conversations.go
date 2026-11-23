@@ -28,14 +28,16 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 100
 	}
-	// The tenant filter comes BEFORE the limit (#189): a caller confined to
-	// a tenant reads a wide page and keeps the first `limit` of its own, so
-	// another tenant's busy chats cannot crowd its own off the list.
-	fetch := limit
-	if _, confined := s.callerTenant(r); confined {
-		fetch = 5000
+	// The tenant filter is IN the query for a caller confined to a tenant
+	// (#189), so another tenant's busy chats cannot crowd its own off the
+	// page; tenantVisible below checks each one again.
+	var all []model.Conversation
+	var err error
+	if tenant, confined := s.callerTenant(r); confined && s.store != nil {
+		all, err = s.store.ListConversationsInTenant(r.Context(), tenant, limit)
+	} else {
+		all, err = s.eng.Conversations(r.Context(), limit)
 	}
-	all, err := s.eng.Conversations(r.Context(), fetch)
 	if err != nil {
 		writeErr(w, 500, err)
 		return

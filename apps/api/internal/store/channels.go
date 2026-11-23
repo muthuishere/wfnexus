@@ -93,6 +93,26 @@ func (s *Store) ListChannelMessages(ctx context.Context, channel, runID string, 
 	return scanChannelMessages(rows)
 }
 
+// ListChannelMessagesInTenant is ListChannelMessages for one tenant, filtered
+// in the query (#189). A message is in the tenant of the run it started or
+// answered; one that names no run, or a run no longer there, is the default
+// tenant's.
+func (s *Store) ListChannelMessagesInTenant(ctx context.Context, tenant, channel, runID string, limit int) ([]*ChannelMessage, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.query(ctx, `
+		SELECT `+channelMessageCols+` FROM channel_messages
+		WHERE ($1 = '' OR channel=$1) AND ($2 = '' OR run_id=$2)
+		AND COALESCE((SELECT `+tenantOfProject("r.project")+` FROM workflow_runs r
+			WHERE CAST(r.id AS TEXT) = channel_messages.run_id), '`+DefaultTenant+`') = $4
+		ORDER BY id DESC LIMIT $3`, channel, runID, limit, tenant)
+	if err != nil {
+		return nil, err
+	}
+	return scanChannelMessages(rows)
+}
+
 // PendingChannelMessages are stored but not yet acted on, oldest first.
 func (s *Store) PendingChannelMessages(ctx context.Context, channel string) ([]*ChannelMessage, error) {
 	rows, err := s.query(ctx, `
