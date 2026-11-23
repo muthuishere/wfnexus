@@ -918,6 +918,20 @@ func testOrgStartResolvesInsideTheParentsTenant(t *testing.T) {
 				t.Fatalf("alice starting acme-launch: %d %.300s", r.code, r.body)
 			}
 			f.eng.WaitIdle(15 * time.Second)
+			var created struct {
+				Run struct {
+					ID string `json:"id"`
+				} `json:"run"`
+			}
+			_ = json.Unmarshal([]byte(r.body), &created)
+			st, msg := runStatus(t, f.st, created.Run.ID)
+			// Another tenant's target answers exactly as one not loaded.
+			if !c.started && (st != "failed" || msg != fmt.Sprintf("start: workflow %q is not loaded", c.target)) {
+				t.Errorf("start: %q: the parent ended %s %q, want failed: not loaded", c.target, st, msg)
+			}
+			if c.started && st != "done" {
+				t.Errorf("start: %q: the parent ended %s %q, want done", c.target, st, msg)
+			}
 			if after := runsOfProject(t, f.st, orgGlobexP); after != beforeG {
 				t.Errorf("start: %q from acme started a globex run (%d -> %d)", c.target, beforeG, after)
 			}
