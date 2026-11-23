@@ -87,9 +87,9 @@ func (s *Store) StateFor(ctx context.Context, scope, scopeName string) (map[stri
 // a request, its % and _ are wildcards there, and SQLite's LIKE ignores ASCII
 // case — "%" read every tenant's step state, and "GLOBEX-APP/" globex's (#189).
 func (s *Store) ListStateByPrefix(ctx context.Context, scope, prefix string) ([]StateVar, error) {
-	if prefix == "" {
-		return []StateVar{}, nil
-	}
+	// Every name starts with "": an empty prefix is the whole scope (the
+	// engine lists a module scope that way). substr(x, 1, 0) is "" on both
+	// stores, so the one query serves it.
 	rows, err := s.query(ctx, `
 		SELECT scope, scope_name, key, value, updated_at
 		FROM state_vars WHERE scope=$1 AND substr(scope_name, 1, $3) = $2

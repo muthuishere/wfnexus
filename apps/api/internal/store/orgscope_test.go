@@ -178,6 +178,11 @@ func TestListStateByPrefixIsExact(t *testing.T) {
 		if got, _ := st.ListStateByPrefix(ctx, "step", "%"); len(got) != 0 {
 			t.Errorf(`prefix "%%" matched %d rows`, len(got))
 		}
+		// The empty prefix is the whole scope (the engine lists a module
+		// service scope that way).
+		if got, _ := st.ListStateByPrefix(ctx, "step", ""); len(got) < 4 {
+			t.Errorf("the empty prefix: %d rows, want the whole scope", len(got))
+		}
 		if got, _ := st.ListStateByPrefix(ctx, "step", "PFX-"+sfx+"/wf/"); len(got) != 1 {
 			t.Errorf("the upper-case workflow's own prefix: %d rows, want 1", len(got))
 		}
