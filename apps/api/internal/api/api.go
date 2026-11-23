@@ -786,7 +786,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	p, err := s.eng.Project(r.Context(), src.Name)
+	p, err := s.eng.Project(ctx, src.Name)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
