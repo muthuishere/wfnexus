@@ -65,13 +65,15 @@ describe('SaaS-only sign-in', () => {
   })
 
   test('nothing is shown before the server says which ways in it has', async () => {
-    let answer: (r: Response) => void = () => {}
+    const noAnswer = () => {}
+    let answer: (r: Response) => void = noAnswer
     globalThis.fetch = ((url: string) => {
       if (url === '/api/auth/providers') return new Promise<Response>(r => { answer = r })
       return Promise.resolve(new Response(JSON.stringify({ authenticated: false, loopback: false, authRequired: true }), { status: 200 }))
     }) as unknown as typeof fetch
     render(<Identity />)
-    await screen.findByText('Sign in')
+    await waitFor(() => expect(answer).not.toBe(noAnswer))
+    expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.queryByRole('form', { name: 'Sign in with a password' })).toBeNull()
     answer(new Response(JSON.stringify([sso]), { status: 200 }))
     await screen.findByRole('button', { name: 'Sign in with sso' })

@@ -96,9 +96,10 @@ function SignInCard({ locked }: { locked: string }) {
   // form, as before providers existed: the server decides who may use it.
   const [providers, setProviders] = useState<LoginProvider[] | undefined>(undefined)
   useEffect(() => {
-    api.loginProviders().then(setProviders, () => setProviders([{ name: 'password', type: 'password', kind: 'password' }]))
+    const asBefore: LoginProvider[] = [{ name: 'password', type: 'password', kind: 'password' }]
+    api.loginProviders().then(ps => setProviders(Array.isArray(ps) ? ps : asBefore), () => setProviders(asBefore))
   }, [])
-  if (!providers) return <SignInFrame><h2>Sign in</h2></SignInFrame>
+  if (!providers) return null
   const redirects = providers.filter(p => p.kind === 'redirect')
   const saasOnly = !providers.some(p => p.name === 'password')
   const full = !saasOnly || breakglassRequested()
