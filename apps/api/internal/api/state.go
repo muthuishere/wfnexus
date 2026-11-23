@@ -54,7 +54,7 @@ func (s *Server) orgStateWrite(w http.ResponseWriter, r *http.Request, scope, na
 	if !orgMember(r) {
 		return true
 	}
-	project := s.stateProject(scope, name)
+	project := s.requestStateProject(r, scope, name)
 	if project == "" || !s.tenantVisible(r, project) {
 		notFound(w)
 		return false
@@ -134,7 +134,7 @@ func (s *Server) workflowState(w http.ResponseWriter, r *http.Request) {
 	// global ones (the server's, shown to whoever sees the default tenant).
 	vars := []model.StateVar{}
 	for _, v := range all {
-		if s.tenantVisible(r, s.stateProject(v.Scope, v.ScopeName)) {
+		if s.tenantVisible(r, stateProject(v.Scope, v.ScopeName)) {
 			vars = append(vars, v)
 		}
 	}
@@ -172,7 +172,7 @@ func (s *Server) runStateAddress(w http.ResponseWriter, r *http.Request, scope, 
 	}
 	// The global namespace is the server's (#189): a run of an
 	// organization's does not reach it through this door either.
-	if !s.tenantVisible(r, s.stateProject(scope, name)) {
+	if !s.tenantVisible(r, stateProject(scope, name)) {
 		notFound(w)
 		return "", "", false
 	}
