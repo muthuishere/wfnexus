@@ -10,6 +10,35 @@ import (
 // AUTHENTICATE; roles stay wfnexus's own (members table, users.role).
 type Auth struct {
 	Providers []AuthProvider `yaml:"providers,omitempty"`
+	// PasswordSignIn is whether local password sign-in is offered
+	// (WFX_PASSWORD_SIGNIN, or auth.passwordSignIn): `visible` (the default)
+	// lists it beside the providers; `breakglass` makes the install SaaS-only.
+	// The password provider is not listed, only a superadmin may sign in by
+	// password (at an unlinked URL or `wfx login --user`), and no local user
+	// can be created: people come from the identity provider.
+	PasswordSignIn string `yaml:"passwordSignIn,omitempty"`
+}
+
+// Password sign-in modes (Auth.PasswordSignIn).
+const (
+	PasswordSignInVisible    = "visible"
+	PasswordSignInBreakglass = "breakglass"
+)
+
+// Breakglass reports whether the install is SaaS-only (PasswordSignIn).
+func (a Auth) Breakglass() bool { return a.PasswordSignIn == PasswordSignInBreakglass }
+
+// normalizePasswordSignIn reads the mode: empty is visible, anything other
+// than the two modes is an error, so a typo never silently means visible.
+func normalizePasswordSignIn(v string) (string, error) {
+	switch m := strings.ToLower(strings.TrimSpace(v)); m {
+	case "", PasswordSignInVisible:
+		return PasswordSignInVisible, nil
+	case PasswordSignInBreakglass:
+		return m, nil
+	default:
+		return PasswordSignInVisible, fmt.Errorf("auth.passwordSignIn (WFX_PASSWORD_SIGNIN) %q is not one of visible, breakglass", v)
+	}
 }
 
 // AuthProvider is one login provider. Secrets are never values here: each is

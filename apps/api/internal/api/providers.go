@@ -59,6 +59,7 @@ func buildProviders(s *Server) {
 		}
 	}
 	s.providers = ps
+	s.warnBreakglass()
 	if s.configuredPublicURL() == "" {
 		log.Printf("WARNING: WFX_PUBLIC_URL (publicUrl) is not set: worker join commands, hook and MCP addresses and device links fall back to %s, which other machines may not reach; set WFX_PUBLIC_URL to the address clients use", s.externalBase(nil))
 	}
@@ -68,7 +69,10 @@ func (s *Server) configuredPublicURL() string { return strings.TrimRight(s.eng.P
 
 // listLoginProviders is GET /api/auth/providers, for the sign-in page.
 func (s *Server) listLoginProviders(w http.ResponseWriter, _ *http.Request) {
-	out := []map[string]string{{"name": "password", "type": "password", "kind": "password"}}
+	out := []map[string]string{}
+	if !s.breakglass() {
+		out = append(out, map[string]string{"name": "password", "type": "password", "kind": "password"})
+	}
 	names := make([]string, 0, len(s.providers))
 	for n := range s.providers {
 		names = append(names, n)
@@ -76,6 +80,9 @@ func (s *Server) listLoginProviders(w http.ResponseWriter, _ *http.Request) {
 	sort.Strings(names)
 	for _, n := range names {
 		p := s.providers[n]
+		if !s.providerListed(p) {
+			continue
+		}
 		out = append(out, map[string]string{"name": n, "type": p.Config.Type, "kind": p.Kind()})
 	}
 	writeJSON(w, 200, out)

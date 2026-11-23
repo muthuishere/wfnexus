@@ -91,10 +91,12 @@ func (s *Server) passwordSignIn(w http.ResponseWriter, r *http.Request) {
 		p := s.providers[b.Provider]
 		var id *login.Identity
 		var err error
-		if p != nil && p.Password != nil {
+		// SaaS-only: a password-checking provider would make accounts from a
+		// password, so it signs nobody in (saasonly.go).
+		if p != nil && p.Password != nil && !s.breakglass() {
 			id, err = p.Password.Authenticate(ctx, b.Username, b.Password)
 		}
-		if p == nil || p.Password == nil || err != nil {
+		if p == nil || p.Password == nil || id == nil || err != nil {
 			s.pwLimit.fail(b.Provider+":"+b.Username, time.Now())
 			writeErr(w, http.StatusUnauthorized, errBadCredentials)
 			return
@@ -112,7 +114,9 @@ func (s *Server) passwordSignIn(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			hash = "" // unknown or disabled: verified against nothing, at full cost
 		}
-		if !auth.VerifyPassword(hash, b.Password) || lu == nil {
+		// SaaS-only: a superadmin only, checked after the full-cost verify so
+		// the refusal is the bad-credentials answer in time as well (saasonly.go).
+		if !auth.VerifyPassword(hash, b.Password) || lu == nil || !s.passwordAccountAllowed(lu) {
 			s.pwLimit.fail(b.Username, time.Now())
 			writeErr(w, http.StatusUnauthorized, errBadCredentials)
 			return
@@ -196,6 +200,12 @@ func (s *Server) setUserPassword(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&b); err != nil {
 			writeErr(w, http.StatusBadRequest, errors.New("expected {password}"))
+			return
+		}
+	}
+	if s.breakglass() {
+		if u, err := s.store.UserByName(r.Context(), name); err == nil && u.Role != RoleSuperadmin {
+			writeErr(w, http.StatusForbidden, errPasswordOnlySuperadmin)
 			return
 		}
 	}
