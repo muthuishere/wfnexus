@@ -886,6 +886,11 @@ func (f *orgFixture) witness() map[string]string {
 		"/api/conversations",
 	} {
 		r := f.do(f.root, "GET", p, nil)
+		// A read the per-request deadline cut short (a loaded machine) says
+		// nothing about globex's data: read it again.
+		for i := 0; i < 3 && strings.Contains(r.body, "context deadline exceeded"); i++ {
+			r = f.do(f.root, "GET", p, nil)
+		}
 		out[p] = fmt.Sprintf("%d %s", r.code, r.body)
 	}
 	if bs, err := f.st.ListBundles(context.Background(), store.BundleFilter{Project: orgGlobexP}); err == nil {
