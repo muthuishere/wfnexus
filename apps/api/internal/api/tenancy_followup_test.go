@@ -16,6 +16,7 @@ import (
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/config"
 	"github.com/muthuishere/wfnexus/apps/api/internal/engine"
+	"github.com/muthuishere/wfnexus/apps/api/internal/model"
 	"github.com/muthuishere/wfnexus/apps/api/internal/skills"
 	"github.com/muthuishere/wfnexus/apps/api/internal/store"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
@@ -1100,5 +1101,103 @@ func testOrgRunGuardRefusalIs403(t *testing.T) {
 	r := f.do(f.root, "POST", "/api/workflows/acme-shell/runs", map[string]any{})
 	if r.code != 403 || !strings.Contains(r.body, "guarded") {
 		t.Errorf("a guarded tenant's shell run: got %d, want 403 with the reason: %.200s", r.code, r.body)
+	}
+}
+
+// ---- the workflow state page reads only an existing, visible workflow ----
+
+// Step state of every tenant is on disk; the workflow state page names a
+// workflow that must exist and be the caller's, and every row it returns is
+// the caller's tenant's. A wildcard, a project's name, a stored org project
+// name and a case variant read nothing — as a person in no organization and
+// as an organization's — and each owner still sees their own.
+func TestOrgWorkflowStatePageReadsOnlyAVisibleWorkflow(t *testing.T) {
+	orgOnBothStores(t, testOrgWorkflowStatePageReadsOnlyAVisibleWorkflow)
+}
+
+func testOrgWorkflowStatePageReadsOnlyAVisibleWorkflow(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	for _, s := range []struct{ name, val string }{
+		{orgGlobexP + "/" + orgGlobexW + "/a", "globex-step-secret"},
+		{orgAcmeP + "/" + orgAcmeW + "/a", "acme-step-value"},
+		{"solo-wf/a", "solo-step-value"},
+	} {
+		if err := f.st.PutState(ctx, "step", s.name, "k", s.val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// carol's own workflow whose name, read as a LIKE pattern, also matches
+	// globex's project ("_" is any one character): the prefix must be exact
+	// and every row must be hers, so it shows none of globex's.
+	orgYAML(t, f.dirs[orgSoloP], "globex_app.yaml", orgWF("globex_app", ""))
+	if err := f.eng.ReloadDefinitions(); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.do(f.carol, "GET", "/api/workflows/globex_app/state", nil); r.code != 200 || strings.Contains(r.body, "globex-step-secret") {
+		t.Errorf("carol's own globex_app state page: %d %.300s", r.code, r.body)
+	}
+	for _, who := range []*orgUser{f.carol, f.alice, f.mallory} {
+		for _, name := range []string{"%25", "_", "%25%25", orgGlobexP, "globex_app_x", "GLOBEX-APP", orgAcmeP, orgAcme + "--x", "Globex-App%2F" + orgGlobexW} {
+			r := f.do(who, "GET", "/api/workflows/"+name+"/state", nil)
+			if r.code != 404 || strings.Contains(r.body, "step-") {
+				t.Errorf("%s GET /api/workflows/%s/state: got %d, want the never-existed 404: %.200s", who.name, name, r.code, r.body)
+			}
+		}
+	}
+	for _, c := range []struct {
+		who       *orgUser
+		wf, own   string
+		forbidden []string
+	}{
+		{f.carol, "solo-wf", "solo-step-value", []string{"globex-step-secret", "acme-step-value"}},
+		{f.alice, orgAcmeW, "acme-step-value", []string{"globex-step-secret", "solo-step-value"}},
+		{f.bob, orgGlobexW, "globex-step-secret", []string{"acme-step-value", "solo-step-value"}},
+	} {
+		r := f.do(c.who, "GET", "/api/workflows/"+c.wf+"/state", nil)
+		if r.code != 200 || !strings.Contains(r.body, c.own) {
+			t.Errorf("%s lost their own step state: %d %.300s", c.who.name, r.code, r.body)
+		}
+		for _, x := range c.forbidden {
+			if strings.Contains(r.body, x) {
+				t.Errorf("%s's state page shows %q", c.who.name, x)
+			}
+		}
+	}
+}
+
+// ---- the limit is applied to the tenant's own items ----
+
+// Another tenant's newer conversations and messages do not push the caller's
+// own off a one-item page.
+func TestOrgLimitIsAppliedToTheTenantsOwnItems(t *testing.T) {
+	orgOnBothStores(t, testOrgLimitIsAppliedToTheTenantsOwnItems)
+}
+
+func testOrgLimitIsAppliedToTheTenantsOwnItems(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	// acme's message first, then globex's newer ones.
+	if _, err := f.st.InsertChannelMessage(ctx, &store.ChannelMessage{Channel: "chat", MsgID: "a1", Sender: "x", Text: "acme-own-message"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.st.SetChannelMessageOutcome(ctx, "chat", "a1", f.runA, "started")
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("g-new-%d", i)
+		if _, err := f.st.InsertChannelMessage(ctx, &store.ChannelMessage{Channel: "chat", MsgID: id, Sender: "x", Text: "globex-secret-newer"}); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.st.SetChannelMessageOutcome(ctx, "chat", id, f.runG, "started")
+		// globex's conversation, touched after acme's.
+		time.Sleep(2 * time.Millisecond)
+		if err := f.st.TouchConversation(ctx, model.Conversation{Channel: "chat", Chat: fmt.Sprintf("globex-chat-%d", i), Workflow: orgGlobexW, Project: orgGlobexP, LastRunID: f.runG}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := f.do(f.alice, "GET", "/api/channels/messages?limit=1", nil); !strings.Contains(r.body, "acme-own-message") || len(f.leaks(r.body)) > 0 {
+		t.Errorf("alice's one-message page: %d %.300s", r.code, r.body)
+	}
+	if r := f.do(f.alice, "GET", "/api/conversations?limit=1", nil); !strings.Contains(r.body, "acme-chat") || len(f.leaks(r.body)) > 0 {
+		t.Errorf("alice's one-conversation page: %d %.300s", r.code, r.body)
 	}
 }

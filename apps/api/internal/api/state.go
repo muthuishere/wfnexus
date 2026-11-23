@@ -116,16 +116,25 @@ func (s *Server) deleteState(w http.ResponseWriter, r *http.Request) {
 // workflowState is what the workflow page shows: this workflow's memory, each
 // of its steps', and the global namespace.
 func (s *Server) workflowState(w http.ResponseWriter, r *http.Request) {
-	all, err := s.eng.WorkflowState(r.Context(), urlName(r, "name"))
+	// The workflow must exist and be the caller's to see (#189): a name
+	// that is not a workflow — a project's, "%" — reads nothing, and
+	// answers as a workflow that never existed.
+	name := urlName(r, "name")
+	def := s.eng.Definitions()[name]
+	if def == nil || !s.tenantVisible(r, sourceProject(def)) {
+		notFound(w)
+		return
+	}
+	all, err := s.eng.WorkflowState(r.Context(), name)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	// The global namespace is the server's, not a tenant's (#189): it is
-	// shown only to whoever sees the default tenant.
+	// Every row is checked against the caller's tenant, not only the
+	// global ones (the server's, shown to whoever sees the default tenant).
 	vars := []model.StateVar{}
 	for _, v := range all {
-		if v.Scope != model.StateScopeGlobal || s.tenantVisible(r, "") {
+		if s.tenantVisible(r, s.stateProject(v.Scope, v.ScopeName)) {
 			vars = append(vars, v)
 		}
 	}

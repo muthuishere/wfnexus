@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"unicode/utf8"
 )
 
 // The state store: what a workflow REMEMBERS between runs.
@@ -80,11 +81,19 @@ func (s *Store) StateFor(ctx context.Context, scope, scopeName string) (map[stri
 // prefix. Its one use is the step scope, whose names are '<workflow>/<step>':
 // it is how a workflow's page shows every step's memory without first being
 // told which steps exist.
+//
+// The match is exact and case-sensitive, on both stores: the first
+// len(prefix) characters equal the prefix. Never LIKE: the prefix comes from
+// a request, its % and _ are wildcards there, and SQLite's LIKE ignores ASCII
+// case — "%" read every tenant's step state, and "GLOBEX-APP/" globex's (#189).
 func (s *Store) ListStateByPrefix(ctx context.Context, scope, prefix string) ([]StateVar, error) {
+	// Every name starts with "": an empty prefix is the whole scope (the
+	// engine lists a module scope that way). substr(x, 1, 0) is "" on both
+	// stores, so the one query serves it.
 	rows, err := s.query(ctx, `
 		SELECT scope, scope_name, key, value, updated_at
-		FROM state_vars WHERE scope=$1 AND scope_name LIKE $2
-		ORDER BY scope_name, key`, scope, prefix+"%")
+		FROM state_vars WHERE scope=$1 AND substr(scope_name, 1, $3) = $2
+		ORDER BY scope_name, key`, scope, prefix, utf8.RuneCountInString(prefix))
 	if err != nil {
 		return nil, err
 	}

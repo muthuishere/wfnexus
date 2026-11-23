@@ -41,14 +41,15 @@ func (s *Server) listChannelMessages(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	// The tenant filter comes before the limit (#189): a confined caller
-	// reads the widest page the store gives (500) and keeps `limit` of its
-	// own.
-	fetch := limit
-	if _, confined := s.callerTenant(r); confined {
-		fetch = 500
+	// The tenant filter is IN the query for a caller confined to a tenant
+	// (#189); tenantVisible below checks each message again.
+	var all []*model.ChannelMessage
+	var err error
+	if tenant, confined := s.callerTenant(r); confined && s.store != nil {
+		all, err = s.store.ListChannelMessagesInTenant(r.Context(), tenant, q.Get("channel"), q.Get("run"), limit)
+	} else {
+		all, err = s.eng.ChannelMessages(r.Context(), q.Get("channel"), q.Get("run"), limit)
 	}
-	all, err := s.eng.ChannelMessages(r.Context(), q.Get("channel"), q.Get("run"), fetch)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
