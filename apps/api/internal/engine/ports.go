@@ -83,6 +83,8 @@ type Store interface {
 	StateFor(ctx context.Context, scope, scopeName string) (map[string]string, error)
 	ListState(ctx context.Context, scope, scopeName string) ([]model.StateVar, error)
 	ListStateByPrefix(ctx context.Context, scope, prefix string) ([]model.StateVar, error)
+	DeleteStateNamespace(ctx context.Context, scope, scopeName string) error
+	DeleteStateByPrefix(ctx context.Context, scope, prefix string) error
 
 	// the recent runs of one workflow — a dream's ground truth (memory.go)
 	WorkflowRuns(ctx context.Context, project, workflow string, limit int) ([]*model.Run, error)

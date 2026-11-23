@@ -1201,3 +1201,148 @@ func testOrgLimitIsAppliedToTheTenantsOwnItems(t *testing.T) {
 		t.Errorf("alice's one-conversation page: %d %.300s", r.code, r.body)
 	}
 }
+
+// ---- state rows outlive their workflows: they stay their tenant's ----
+
+// acme's state rows whose workflow is gone are still acme's: a person in no
+// organization who owns workflows named like acme's stored project
+// ("acme--x") or like acme's project ("acme-app") reads none of them, by the
+// workflow page or the operator's door. acme still reads its own live state.
+func TestOrgStaleStateRowsStayTheirTenants(t *testing.T) {
+	orgOnBothStores(t, testOrgStaleStateRowsStayTheirTenants)
+}
+
+func testOrgStaleStateRowsStayTheirTenants(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	if err := f.st.BindProject(ctx, orgAcme, orgAcme+"--x"); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []struct{ scope, name, val string }{
+		{"step", orgAcme + "--x/wf/a", "acme-stale-step"},
+		{"workflow", orgAcme + "--x/wf", "acme-stale-wf"},
+		{"step", orgAcmeP + "/acme-gone/a", "acme-stale-gone"},
+		{"workflow", orgAcmeP + "/acme-gone", "acme-stale-gone-wf"},
+		{"step", orgAcmeP + "/" + orgAcmeW + "/a", "acme-live-step"},
+	} {
+		if err := f.st.PutState(ctx, s.scope, s.name, "k", s.val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// carol's own workflows, named like acme's stored project and project
+	// (put on disk by an operator: through the API she cannot name one
+	// "acme--x", see TestOrgNoOneSquatsAnOrgStoredName).
+	orgYAML(t, f.dirs[orgSoloP], "squat-x.yaml", orgWF(orgAcme+"--x", ""))
+	orgYAML(t, f.dirs[orgSoloP], "squat-app.yaml", orgWF(orgAcmeP, ""))
+	if err := f.eng.ReloadDefinitions(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{
+		"/api/workflows/" + orgAcme + "--x/state",
+		"/api/workflows/" + orgAcmeP + "/state",
+	} {
+		r := f.do(f.carol, "GET", p, nil)
+		if r.code != 200 || strings.Contains(r.body, "acme-") {
+			t.Errorf("carol GET %s: %d %.300s", p, r.code, r.body)
+		}
+	}
+	for _, q := range []string{
+		"scope=workflow&name=" + orgAcme + "--x/wf",
+		"scope=step&name=" + orgAcme + "--x/wf/a",
+		"scope=workflow&name=" + orgAcmeP + "/acme-gone",
+		"scope=step&name=" + orgAcmeP + "/acme-gone/a",
+	} {
+		if r := f.do(f.carol, "GET", "/api/state?"+q, nil); r.code != 404 || strings.Contains(r.body, "acme-") {
+			t.Errorf("carol GET /api/state?%s: %d %.300s", q, r.code, r.body)
+		}
+	}
+	// The owner twin: acme reads its own live state.
+	if r := f.do(f.alice, "GET", "/api/workflows/"+orgAcmeW+"/state", nil); !strings.Contains(r.body, "acme-live-step") {
+		t.Errorf("alice lost her own live step state: %d %.300s", r.code, r.body)
+	}
+}
+
+// No one but an organization (in its own namespace) or the operator names a
+// project or workflow with "--" on an install with organizations.
+func TestOrgNoOneSquatsAnOrgStoredName(t *testing.T) {
+	orgOnBothStores(t, testOrgNoOneSquatsAnOrgStoredName)
+}
+
+func testOrgNoOneSquatsAnOrgStoredName(t *testing.T) {
+	f := newOrgFixture(t, "")
+	for _, p := range []string{orgSoloP, "local"} {
+		if err := f.st.SetMember(context.Background(), store.MemberProject, p, f.carol.u.ID, store.ProjectAdmin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := orgAcme + "--x"
+	if r := f.do(f.carol, "PUT", "/api/workflows/"+name+"?project="+orgSoloP, orgDef(name)); r.code != 400 {
+		t.Errorf("carol saving workflow %q: got %d, want 400: %.200s", name, r.code, r.body)
+	}
+	if f.eng.Definitions()[name] != nil {
+		t.Errorf("carol's %q exists", name)
+	}
+	// Without "--" she saves as before; the operator may use it.
+	if r := f.do(f.carol, "PUT", "/api/workflows/plain-x?project="+orgSoloP, orgDef("plain-x")); r.code != 200 {
+		t.Errorf("carol saving plain-x: %d %.200s", r.code, r.body)
+	}
+	if r := f.do(f.root, "PUT", "/api/workflows/op--x?project="+orgSoloP, orgDef("op--x")); r.code != 200 {
+		t.Errorf("the operator saving op--x: %d %.200s", r.code, r.body)
+	}
+}
+
+// A workflow's state goes with it; a project's with the project; and a
+// project bound to a tenant keeps its workflows' state under their bound
+// names.
+func TestOrgStateGoesWithItsWorkflowAndProject(t *testing.T) {
+	orgOnBothStores(t, testOrgStateGoesWithItsWorkflowAndProject)
+}
+
+func testOrgStateGoesWithItsWorkflowAndProject(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	count := func(scope, name string, prefix bool) int {
+		var vs []store.StateVar
+		var err error
+		if prefix {
+			vs, err = f.st.ListStateByPrefix(ctx, scope, name)
+		} else {
+			vs, err = f.st.ListState(ctx, scope, name)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(vs)
+	}
+	// A local workflow deleted: its state rows go.
+	if r := f.do(f.root, "PUT", "/api/workflows/tmp-wf", orgDef("tmp-wf")); r.code != 200 {
+		t.Fatalf("saving tmp-wf: %d %.200s", r.code, r.body)
+	}
+	_ = f.st.PutState(ctx, "workflow", "tmp-wf", "k", "v")
+	_ = f.st.PutState(ctx, "step", "tmp-wf/a", "k", "v")
+	if r := f.do(f.root, "DELETE", "/api/workflows/tmp-wf", nil); r.code != 200 {
+		t.Fatalf("deleting tmp-wf: %d %.200s", r.code, r.body)
+	}
+	if n := count("workflow", "tmp-wf", false) + count("step", "tmp-wf/", true); n != 0 {
+		t.Errorf("a deleted workflow left %d state rows", n)
+	}
+	// A project removed: its state rows go.
+	_ = f.st.PutState(ctx, "step", orgAcmeP+"/"+orgAcmeW+"/a", "k", "v")
+	if r := f.do(f.root, "DELETE", "/api/projects/"+orgAcmeP, nil); r.code != 200 {
+		t.Fatalf("removing acme-app: %d %.200s", r.code, r.body)
+	}
+	if n := count("project", orgAcmeP, false) + count("step", orgAcmeP+"/", true) + count("workflow", orgAcmeP+"/", true); n != 0 {
+		t.Errorf("a removed project left %d state rows", n)
+	}
+	// A project bound: its workflows' bare-keyed state moves to the bound
+	// key, so nothing bare (the default tenant's) is left of it.
+	_ = f.st.PutState(ctx, "workflow", "solo-wf", "k", "solo-before-bind")
+	_ = f.st.PutState(ctx, "step", "solo-wf/a", "k", "solo-step-before-bind")
+	if r := f.do(f.root, "POST", "/api/tenants/"+orgAcme+"/projects", map[string]any{"project": orgSoloP}); r.code/100 != 2 {
+		t.Fatalf("binding solo-app: %d %.200s", r.code, r.body)
+	}
+	if count("workflow", "solo-wf", false)+count("step", "solo-wf/", true) != 0 ||
+		count("workflow", orgSoloP+"/solo-wf", false) != 1 || count("step", orgSoloP+"/solo-wf/", true) != 1 {
+		t.Errorf("binding did not move solo-wf's state to %s/solo-wf", orgSoloP)
+	}
+}

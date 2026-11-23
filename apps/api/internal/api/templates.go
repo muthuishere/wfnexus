@@ -68,6 +68,9 @@ func (s *Server) copy(w http.ResponseWriter, r *http.Request, take copyFn) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if !s.noOrgSeparator(w, r, body.As) {
+		return
+	}
 	def, err := take(r.Context(), urlName(r, "name"), body.As)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)

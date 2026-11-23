@@ -227,7 +227,7 @@ func (s *Server) tenantGate(r *http.Request) bool {
 	case path == "/api/state" || strings.HasPrefix(path, "/api/state/"):
 		// A list or a delete names its namespace in the query. No scope, or
 		// the global one, is the server's (stateProject "").
-		return s.tenantVisible(r, s.stateProject(q.Get("scope"), q.Get("name")))
+		return s.tenantVisible(r, s.requestStateProject(r, q.Get("scope"), q.Get("name")))
 	}
 	return true
 }
@@ -240,24 +240,45 @@ func sourceProject(d *workflow.Definition) string {
 	return d.Source
 }
 
-// stateProject names the project a state namespace belongs to: a workflow's
-// (and its steps') is the workflow's project, a project's is the project.
-// The global namespace, and anything else, belongs to no project: "" — the
-// default tenant's, which no organization sees.
-func (s *Server) stateProject(scope, name string) string {
+// stateProject names the project a STORED state namespace belongs to, read
+// from the stored name itself — never from which workflows happen to be
+// loaded, because a row outlives its workflow (#189):
+//
+//	project  <project>                   that project
+//	workflow <project>/<workflow>        that project (engine.StateWorkflow
+//	step     <project>/<workflow>/<step>   keys a bound project's this way)
+//	workflow <workflow>, step <workflow>/<step>
+//	                                     a bare key: an unbound project's
+//	                                     (the default tenant's), the only
+//	                                     kind StateWorkflow leaves bare
+//	global, anything else                "": the default tenant's
+//
+// tenantVisible then asks the project's binding, so a stored org project
+// name ("acme--x") is acme's whether or not anything of it is loaded.
+// A name from a REQUEST is turned into its stored name first
+// (stateStoreName).
+func stateProject(scope, key string) string {
 	switch scope {
-	case model.StateScopeWorkflow:
-		return s.eng.ProjectFor(name)
-	case model.StateScopeStep:
-		// <workflow>/<step>; the workflow may itself be qualified.
-		if i := strings.LastIndexByte(name, '/'); i > 0 {
-			return s.eng.ProjectFor(name[:i])
-		}
-		return s.eng.ProjectFor(name)
 	case model.StateScopeProject:
-		return name
+		return key
+	case model.StateScopeStep:
+		i := strings.LastIndexByte(key, '/')
+		if i <= 0 {
+			return ""
+		}
+		key = key[:i]
+		fallthrough
+	case model.StateScopeWorkflow:
+		if p, _, ok := strings.Cut(key, "/"); ok {
+			return p
+		}
 	}
 	return ""
+}
+
+// requestStateProject is stateProject for a namespace named in a request.
+func (s *Server) requestStateProject(r *http.Request, scope, name string) string {
+	return stateProject(scope, s.stateStoreName(r, scope, name))
 }
 
 // operatorOnly names the routes that are the server's and not any tenant's,
@@ -562,4 +583,36 @@ func (s *Server) eventVisible(r *http.Request, ev *store.Event) bool {
 	}
 	child, err := s.store.GetRun(r.Context(), id)
 	return err == nil && s.tenantVisible(r, child.Project)
+}
+
+// installHasTenants: some tenant other than the default one exists — an
+// install with organizations (or service tenants). A store error is "yes".
+func (s *Server) installHasTenants(ctx context.Context) bool {
+	if s.store == nil {
+		return false
+	}
+	ts, err := s.store.ListTenants(ctx)
+	if err != nil {
+		return true
+	}
+	for _, t := range ts {
+		if t.ID != store.DefaultTenant {
+			return true
+		}
+	}
+	return false
+}
+
+// noOrgSeparator refuses (400) a project or workflow name that carries "--"
+// from anyone not creating inside an organization's own namespace, on an
+// install with tenants (#189): "<tenant>--<name>" is how an organization's
+// projects are stored, and a default-tenant workflow or project named like
+// one is a squat on its name. A superadmin, the operator, may. It answers
+// itself; true means go on.
+func (s *Server) noOrgSeparator(w http.ResponseWriter, r *http.Request, name string) bool {
+	if !strings.Contains(name, orgProjectSep) || orgPerson(r) != nil || s.isSuper(r) || !s.installHasTenants(r.Context()) {
+		return true
+	}
+	writeErr(w, http.StatusBadRequest, fmt.Errorf("a name may not contain %q on an install with organizations", orgProjectSep))
+	return false
 }
