@@ -103,13 +103,13 @@ func (s *Server) finishJob(w http.ResponseWriter, r *http.Request) {
 	// the job there is no run to scrub for, so nothing is stored.
 	job, err := s.store.GetJob(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+		writeFixed(w, http.StatusNotFound, "job not found", err)
 		return
 	}
 	res = s.eng.ScrubJobResult(r.Context(), job.RunID, job.Payload, res)
 	raw, _ := json.Marshal(res)
 	if err := s.store.FinishJob(r.Context(), id, wk.ID, raw); err != nil {
-		writeErr(w, http.StatusConflict, err)
+		writeFixed(w, http.StatusConflict, "the job could not be finished: it is not leased to this worker, or already finished", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -131,7 +131,7 @@ func (s *Server) workerEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.store.GetJob(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+		writeFixed(w, http.StatusNotFound, "job not found", err)
 		return
 	}
 	// Only the worker holding the job may write to that run's log.

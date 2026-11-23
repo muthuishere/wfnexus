@@ -91,7 +91,9 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 	}
 	u := &store.User{Name: b.Name, DisplayName: b.DisplayName, Role: b.Role, Project: b.Project}
 	if err := s.store.CreateUser(r.Context(), u); err != nil {
-		writeErr(w, 400, err)
+		// The store's text names tables and constraints; the likely cause is
+		// a taken name, and the log has the rest.
+		writeFixed(w, 400, "the user could not be created: the name may already be taken", err)
 		return
 	}
 	// No credential is minted here: the person signs in (password reset,

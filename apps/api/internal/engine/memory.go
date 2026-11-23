@@ -391,10 +391,18 @@ func (e *Engine) Dream(ctx context.Context, wf, project string) (DreamResult, er
 	out.Reply = strings.TrimSpace(res.Text)
 	out.Changed = readOr(filepath.Join(dir, "memory", "log.md")) != before
 	if res.IsError || res.Status == "error" {
-		return out, fmt.Errorf("dream failed: %s", out.Reply)
+		return out, &DreamFailed{Reply: out.Reply}
 	}
 	return out, nil
 }
+
+// DreamFailed is a dream pass the model itself reported as failed. Its text is
+// the model's reply, the one dream error meant for the person who asked; every
+// other error from Dream (the store, the memory directory, the provider) is
+// the server's own and is not shown to the caller.
+type DreamFailed struct{ Reply string }
+
+func (e *DreamFailed) Error() string { return "dream failed: " + e.Reply }
 
 // dreamAll dreams every memory home on disk, one at a time. Called daily by
 // the scheduler; a failure is logged and the next home goes on.

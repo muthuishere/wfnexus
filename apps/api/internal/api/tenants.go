@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -150,12 +151,23 @@ func (s *Server) bindTenantProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errors.New("project is required"))
 		return
 	}
+	// The project's workflows keep their state under their qualified names
+	// once it is bound (#189): the state moves FIRST, and a binding whose
+	// state could not move is refused, so no bare row of a bound project —
+	// read as the default tenant's — is left behind. A binding that then
+	// fails puts the state back.
+	if rerr := s.eng.RekeyBoundState(r.Context(), b.Project); rerr != nil {
+		log.Printf("tenants: moving the state of %s to its bound keys: %v", b.Project, rerr)
+		if uerr := s.eng.UnrekeyState(context.WithoutCancel(r.Context()), b.Project); uerr != nil {
+			log.Printf("tenants: putting the state of %s back: %v", b.Project, uerr)
+		}
+		writeErr(w, 500, errors.New("the project's state could not be moved; it is not bound"))
+		return
+	}
 	err := s.store.BindProject(r.Context(), t, b.Project)
-	if err == nil {
-		// The project's workflows keep their state under their qualified
-		// names from now on (#189).
-		if rerr := s.eng.RekeyBoundState(r.Context(), b.Project); rerr != nil {
-			log.Printf("tenants: moving the state of %s to its bound keys: %v", b.Project, rerr)
+	if err != nil {
+		if uerr := s.eng.UnrekeyState(context.WithoutCancel(r.Context()), b.Project); uerr != nil {
+			log.Printf("tenants: putting the state of %s back: %v", b.Project, uerr)
 		}
 	}
 	if err != nil {

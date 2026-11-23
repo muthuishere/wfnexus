@@ -603,12 +603,15 @@ func (s *Server) installHasTenants(ctx context.Context) bool {
 	return false
 }
 
-// noOrgSeparator refuses (400) a project or workflow name that carries "--"
-// from anyone not creating inside an organization's own namespace, on an
-// install with tenants (#189): "<tenant>--<name>" is how an organization's
-// projects are stored, and a default-tenant workflow or project named like
-// one is a squat on its name. A superadmin, the operator, may. It answers
-// itself; true means go on.
+// noOrgSeparator refuses a project or workflow name that carries "--" from
+// anyone not creating inside an organization's own namespace, on an install
+// with tenants (#189): "<tenant>--<name>" is how an organization's projects
+// are stored, and a default-tenant workflow or project named like one is a
+// squat on its name. A superadmin, the operator, may. The answer is 400 to
+// a person who may create there; a person who may not (no role on the
+// project, or a project create, which needs a superadmin) is refused 403 by
+// authorize first, as for any create they may not make. It answers itself;
+// true means go on.
 func (s *Server) noOrgSeparator(w http.ResponseWriter, r *http.Request, name string) bool {
 	if !strings.Contains(name, orgProjectSep) || orgPerson(r) != nil || s.isSuper(r) || !s.installHasTenants(r.Context()) {
 		return true
