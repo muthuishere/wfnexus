@@ -26,6 +26,7 @@ import (
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/auth"
 	"github.com/muthuishere/wfnexus/apps/api/internal/blob"
+	"github.com/muthuishere/wfnexus/apps/api/internal/buildinfo"
 	"github.com/muthuishere/wfnexus/apps/api/internal/catalog"
 	"github.com/muthuishere/wfnexus/apps/api/internal/engine"
 	"github.com/muthuishere/wfnexus/apps/api/internal/issuer"
@@ -136,6 +137,9 @@ func New(eng *engine.Engine, st *store.Store, bl blob.Store, addr, uiDir string,
 	buildProviders(s)
 	// Every execution asks the tenant's organization policy first (#189).
 	eng.SetRunGuard(s.tenantRunGuard)
+	if w := proxyWarning(s.loopbackOnly, eng.TrustedProxies()); w != "" {
+		log.Print(w)
+	}
 	s.events = newEventLoop()
 	if st != nil {
 		eng.OnRunStatus(s.recordRunEvent)
@@ -145,7 +149,9 @@ func New(eng *engine.Engine, st *store.Store, bl blob.Store, addr, uiDir string,
 		}
 	}
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID, middleware.RealIP, middleware.Logger, middleware.Recoverer)
+	// clientIP, not chi's RealIP: RealIP believes forwarding headers from
+	// anyone, which let any caller choose its own rate-limit key (clientip.go).
+	r.Use(middleware.RequestID, clientIP(eng.TrustedProxies()), middleware.Logger, middleware.Recoverer)
 	// Route on the ESCAPED path so an encoded slash survives routing.
 	//
 	// A workflow from an imported source is addressed as `source/name`, and chi
@@ -229,7 +235,12 @@ func New(eng *engine.Engine, st *store.Store, bl blob.Store, addr, uiDir string,
 		// Tenants, service principals and the tenant routes (tenants.go).
 		s.tenantRoutes(r)
 
-		r.Get("/health", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]any{"ok": true}) })
+		// Public and cheap, and it says WHICH build answered: a deployment
+		// must be able to prove the release it runs.
+		r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+			bi := buildinfo.Get()
+			writeJSON(w, 200, map[string]any{"ok": true, "version": bi.Version, "commit": bi.Commit})
+		})
 		r.Get("/skills", s.listSkills)
 		s.skillSourceRoutes(r)
 		r.Get("/tools", s.listTools)
