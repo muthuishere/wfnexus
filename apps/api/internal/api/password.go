@@ -116,7 +116,7 @@ func (s *Server) passwordSignIn(w http.ResponseWriter, r *http.Request) {
 		}
 		// SaaS-only: a superadmin only, checked after the full-cost verify so
 		// the refusal is the bad-credentials answer in time as well (saasonly.go).
-		if !auth.VerifyPassword(hash, b.Password) || lu == nil || !s.passwordAccountAllowed(lu) {
+		if !verifyPassword(hash, b.Password) || lu == nil || !s.passwordAccountAllowed(lu) {
 			s.pwLimit.fail(b.Username, time.Now())
 			writeErr(w, http.StatusUnauthorized, errBadCredentials)
 			return
@@ -203,11 +203,9 @@ func (s *Server) setUserPassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if s.breakglass() {
-		if u, err := s.store.UserByName(r.Context(), name); err == nil && u.Role != RoleSuperadmin {
-			writeErr(w, http.StatusForbidden, errPasswordOnlySuperadmin)
-			return
-		}
+	if code, err := s.passwordTargetAllowed(r.Context(), name); err != nil {
+		writeErr(w, code, err)
+		return
 	}
 	generated := b.Password == ""
 	if generated {

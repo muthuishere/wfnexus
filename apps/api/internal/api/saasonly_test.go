@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -357,6 +359,89 @@ func TestSaaSOnlyDeviceGrant(t *testing.T) {
 				tok, _ := issued["access_token"].(string)
 				if r := do(h, "GET", "/api/whoami", tok, nil); r.Code != 200 || decode(t, r)["name"] != who {
 					t.Fatalf("the CLI token approved by %s: %d %s", who, r.Code, r.Body)
+				}
+			}
+		})
+	}
+}
+
+// M5: the full-cost verify runs for a non-superadmin too, against that
+// account's real hash, before the refusal. Checking the role first would skip
+// it and make that account's refusal measurably faster (a timing oracle).
+func TestSaaSOnlyRefusedAccountIsStillVerified(t *testing.T) {
+	h, st := saasServer(t, config.PasswordSignInBreakglass, newMockOP(t, "s3cret-value"))
+	pwUser(t, st, "ana", "", "ana-password-1234", false)
+	type call struct {
+		hash string
+		ok   bool
+	}
+	var calls []call
+	real := verifyPassword
+	verifyPassword = func(hash, pw string) bool {
+		ok := real(hash, pw)
+		calls = append(calls, call{hash, ok})
+		return ok
+	}
+	t.Cleanup(func() { verifyPassword = real })
+
+	if res := signIn(h, "192.0.2.10", "ana", "ana-password-1234"); res.Code != 401 {
+		t.Fatalf("a non-superadmin signed in: %d %s", res.Code, res.Body)
+	}
+	if len(calls) != 1 || !strings.HasPrefix(calls[0].hash, "$argon2id$") || !calls[0].ok {
+		t.Fatalf("the refused account's password was not verified against its hash: %+v", calls)
+	}
+}
+
+// M8: a non-superadmin presenting the RIGHT password is refused and counted
+// by the per-username limiter exactly like a wrong password; otherwise the
+// limiter (429 or not) would tell an attacker which guess was right.
+func TestSaaSOnlyRightPasswordOfARefusedAccountIsCounted(t *testing.T) {
+	h, st := saasServer(t, config.PasswordSignInBreakglass, newMockOP(t, "s3cret-value"))
+	pwUser(t, st, "ana", "", "ana-password-1234", false)
+	pwUser(t, st, "bo", "", "bo-password-12345", false)
+	for _, c := range []struct{ user, pw string }{{"ana", "ana-password-1234"}, {"bo", "wrong-password-12"}} {
+		for i := 0; i < verifyPerMinute; i++ {
+			if res := signIn(h, fmt.Sprintf("198.51.100.%d", 10+i), c.user, c.pw); res.Code != 401 {
+				t.Fatalf("%s attempt %d: %d %s", c.user, i, res.Code, res.Body)
+			}
+		}
+		if res := signIn(h, "198.51.100.200", c.user, c.pw); res.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s: after %d refusals the next attempt got %d, want 429", c.user, verifyPerMinute, res.Code)
+		}
+	}
+}
+
+// The reset guard fails closed: a lookup error refuses (500, generic body)
+// and sets nothing; an unknown account is 404. Visible never consults it.
+func TestSaaSOnlyPasswordResetGuardFailsClosed(t *testing.T) {
+	for _, mode := range signInModes {
+		t.Run(mode, func(t *testing.T) {
+			h, st := saasServer(t, mode, newMockOP(t, "s3cret-value"))
+			boss := user(t, st, "boss", RoleSuperadmin, "")
+			user(t, st, "ana", "", "")
+			real := userByName
+			userByName = func(context.Context, *store.Store, string) (*store.User, error) {
+				return nil, errors.New(`pq: relation "users" does not exist`)
+			}
+			t.Cleanup(func() { userByName = real })
+
+			res := do(h, "POST", "/api/users/ana/password", boss, nil)
+			u, err := st.UserByName(context.Background(), "ana")
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case config.PasswordSignInVisible:
+				if res.Code != 200 || !u.HasPassword {
+					t.Fatalf("visible: the reset changed: %d %s", res.Code, res.Body)
+				}
+			case config.PasswordSignInBreakglass:
+				if res.Code != 500 || u.HasPassword || strings.Contains(res.Body.String(), "relation") {
+					t.Fatalf("breakglass: a failed lookup let the reset through: %d %s (hasPassword %v)", res.Code, res.Body, u.HasPassword)
+				}
+				userByName = real
+				if res := do(h, "POST", "/api/users/nobody/password", boss, nil); res.Code != 404 {
+					t.Fatalf("breakglass: an unknown account: %d %s", res.Code, res.Body)
 				}
 			}
 		})

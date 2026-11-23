@@ -1,8 +1,12 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"log"
+	"net/http"
+
+	"github.com/muthuishere/wfnexus/apps/api/internal/auth"
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/login"
 	"github.com/muthuishere/wfnexus/apps/api/internal/store"
@@ -33,6 +37,37 @@ var errUsersFromIdP = errors.New("users come from the identity provider: this se
 
 // errPasswordOnlySuperadmin refuses a password for anyone but a superadmin.
 var errPasswordOnlySuperadmin = errors.New("only a superadmin may hold a password on a SaaS-only server (auth.passwordSignIn: breakglass); everyone else signs in through the identity provider")
+
+// verifyPassword is auth.VerifyPassword, a variable so a test can prove the
+// full-cost verify runs for every local sign-in, refused or not: a check that
+// skipped it for an account it was going to refuse would answer faster for
+// that account (a timing oracle).
+var verifyPassword = auth.VerifyPassword
+
+// userByName is the store lookup passwordTargetAllowed makes, a variable so
+// a test can make it fail.
+var userByName = func(ctx context.Context, st *store.Store, name string) (*store.User, error) {
+	return st.UserByName(ctx, name)
+}
+
+// passwordTargetAllowed is whether an admin may set name's password. Under
+// breakglass only a superadmin may hold one, and a lookup that fails refuses
+// (fail closed): an unknown account is 404, any other error 500.
+func (s *Server) passwordTargetAllowed(ctx context.Context, name string) (int, error) {
+	if !s.breakglass() {
+		return 0, nil
+	}
+	u, err := userByName(ctx, s.store, name)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return http.StatusNotFound, errNotFound
+	case err != nil:
+		return http.StatusInternalServerError, err
+	case u.Role != RoleSuperadmin:
+		return http.StatusForbidden, errPasswordOnlySuperadmin
+	}
+	return 0, nil
+}
 
 // breakglass reports whether this server is SaaS-only.
 func (s *Server) breakglass() bool { return s.eng.AuthConfig().Breakglass() }
