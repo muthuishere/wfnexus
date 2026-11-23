@@ -1127,8 +1127,18 @@ func testOrgWorkflowStatePageReadsOnlyAVisibleWorkflow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// carol's own workflow whose name, read as a LIKE pattern, also matches
+	// globex's project ("_" is any one character): the prefix must be exact
+	// and every row must be hers, so it shows none of globex's.
+	orgYAML(t, f.dirs[orgSoloP], "globex_app.yaml", orgWF("globex_app", ""))
+	if err := f.eng.ReloadDefinitions(); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.do(f.carol, "GET", "/api/workflows/globex_app/state", nil); r.code != 200 || strings.Contains(r.body, "globex-step-secret") {
+		t.Errorf("carol's own globex_app state page: %d %.300s", r.code, r.body)
+	}
 	for _, who := range []*orgUser{f.carol, f.alice, f.mallory} {
-		for _, name := range []string{"%25", "_", "%25%25", orgGlobexP, "globex_app", "GLOBEX-APP", orgAcmeP, orgAcme + "--x", "Globex-App%2F" + orgGlobexW} {
+		for _, name := range []string{"%25", "_", "%25%25", orgGlobexP, "globex_app_x", "GLOBEX-APP", orgAcmeP, orgAcme + "--x", "Globex-App%2F" + orgGlobexW} {
 			r := f.do(who, "GET", "/api/workflows/"+name+"/state", nil)
 			if r.code != 404 || strings.Contains(r.body, "step-") {
 				t.Errorf("%s GET /api/workflows/%s/state: got %d, want the never-existed 404: %.200s", who.name, name, r.code, r.body)
