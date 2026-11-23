@@ -387,8 +387,10 @@ func testOrgProjectNamesCannotForgeTheTenantPrefix(t *testing.T) {
 	}
 	// Visibility is the binding, never the prefix: an unbound project the
 	// operator named "acme--sneaky" is not acme's.
-	if r := f.do(f.root, "POST", "/api/projects", map[string]any{"name": orgAcme + "--sneaky", "create": true}); r.code != 201 {
-		t.Fatalf("the operator creating an unbound project: %d %.200s", r.code, r.body)
+	// Made directly, not through a request: f.call gives every request a
+	// short deadline, and git init on a loaded machine can outlast it.
+	if _, err := f.eng.CreateProject(context.Background(), orgAcme+"--sneaky", ""); err != nil {
+		t.Fatalf("the operator creating an unbound project: %v", err)
 	}
 	for _, p := range []string{"/api/projects/sneaky", "/api/projects/" + orgAcme + "--sneaky"} {
 		if r := f.do(f.alice, "GET", p, nil); r.code != 404 {
