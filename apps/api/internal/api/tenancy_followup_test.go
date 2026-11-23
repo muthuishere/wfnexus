@@ -1346,3 +1346,112 @@ func testOrgStateGoesWithItsWorkflowAndProject(t *testing.T) {
 		t.Errorf("binding did not move solo-wf's state to %s/solo-wf", orgSoloP)
 	}
 }
+
+// ---- lows ----
+
+// "--" in a name: 400 to a person who may create there, 403 to one who may
+// not (authorization refuses first, as for any create they may not make).
+func TestOrgSeparatorRefusalCodes(t *testing.T) { orgOnBothStores(t, testOrgSeparatorRefusalCodes) }
+
+func testOrgSeparatorRefusalCodes(t *testing.T) {
+	f := newOrgFixture(t, "")
+	name := orgAcme + "--x"
+	if r := f.do(f.carol, "PUT", "/api/workflows/"+name+"?project="+orgSoloP, orgDef(name)); r.code != 403 {
+		t.Errorf("carol (no role) saving %q: got %d, want 403", name, r.code)
+	}
+	if r := f.do(f.carol, "POST", "/api/projects", map[string]any{"name": name, "create": true}); r.code != 403 {
+		t.Errorf("carol creating project %q: got %d, want 403", name, r.code)
+	}
+	if err := f.st.SetMember(context.Background(), store.MemberProject, orgSoloP, f.carol.u.ID, store.ProjectAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.do(f.carol, "PUT", "/api/workflows/"+name+"?project="+orgSoloP, orgDef(name)); r.code != 400 {
+		t.Errorf("carol (project admin) saving %q: got %d, want 400", name, r.code)
+	}
+}
+
+// A project named "acme--y" that an operator made before organizations
+// blocks acme's "y"; the refusal is the same answer as any refused create
+// and never names the stored name or says it exists.
+func TestOrgCreateRefusalNamesNothing(t *testing.T) {
+	orgOnBothStores(t, testOrgCreateRefusalNamesNothing)
+}
+
+func testOrgCreateRefusalNamesNothing(t *testing.T) {
+	f := newOrgFixture(t, "")
+	if _, err := f.eng.CreateProject(context.Background(), orgAcme+"--y", ""); err != nil {
+		t.Fatal(err)
+	}
+	squat := f.do(f.alice, "POST", "/api/projects", map[string]any{"name": "y", "create": true})
+	if squat.code != 400 || strings.Contains(squat.body, "--y") || strings.Contains(squat.body, "exist") {
+		t.Errorf("alice creating y over a pre-org acme--y: %d %.200s", squat.code, squat.body)
+	}
+	if r := f.do(f.alice, "POST", "/api/projects", map[string]any{"name": "z", "create": true}); r.code != 201 {
+		t.Fatalf("alice creating z: %d %.200s", r.code, r.body)
+	}
+	again := f.do(f.alice, "POST", "/api/projects", map[string]any{"name": "z", "create": true})
+	if again.code != squat.code || strings.TrimSpace(again.body) != strings.TrimSpace(squat.body) {
+		t.Errorf("two refusals differ: %d %s / %d %s", squat.code, squat.body, again.code, again.body)
+	}
+}
+
+// A binding whose state cannot move is refused: the project stays unbound
+// and its state where it was.
+func TestOrgBindIsRefusedWhenStateCannotMove(t *testing.T) {
+	orgOnBothStores(t, testOrgBindIsRefusedWhenStateCannotMove)
+}
+
+func testOrgBindIsRefusedWhenStateCannotMove(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	if err := f.st.PutState(ctx, "workflow", "solo-wf", "k", "solo-bare"); err != nil {
+		t.Fatal(err)
+	}
+	if orgStoreKind == "pg" {
+		execSQL(t, f.st, "CREATE FUNCTION refuse_state() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$")
+		execSQL(t, f.st, "CREATE TRIGGER refuse_state BEFORE INSERT ON state_vars FOR EACH ROW EXECUTE FUNCTION refuse_state()")
+		t.Cleanup(func() {
+			_, _ = f.st.DB().Exec("DROP TRIGGER IF EXISTS refuse_state ON state_vars")
+			_, _ = f.st.DB().Exec("DROP FUNCTION IF EXISTS refuse_state()")
+		})
+	} else {
+		execSQL(t, f.st, "CREATE TRIGGER refuse_state BEFORE INSERT ON state_vars BEGIN SELECT RAISE(ABORT, 'refused'); END")
+	}
+	if r := f.do(f.root, "POST", "/api/tenants/"+orgAcme+"/projects", map[string]any{"project": orgSoloP}); r.code/100 == 2 {
+		t.Errorf("a binding whose state could not move went through: %d %.200s", r.code, r.body)
+	}
+	if tp := f.tenantProjects(t, orgAcme); strings.Contains(strings.Join(tp, ","), orgSoloP) {
+		t.Errorf("solo-app was bound anyway: %v", tp)
+	}
+	if vs, err := f.st.ListState(ctx, "workflow", "solo-wf"); err != nil || len(vs) != 1 {
+		t.Errorf("solo-wf's state moved or vanished: %v %v", vs, err)
+	}
+}
+
+// An org-admin deletes her own tenant's workflow, and its state goes with it.
+func TestOrgAdminDeletesHerWorkflowAndItsState(t *testing.T) {
+	orgOnBothStores(t, testOrgAdminDeletesHerWorkflowAndItsState)
+}
+
+func testOrgAdminDeletesHerWorkflowAndItsState(t *testing.T) {
+	f := newOrgFixture(t, "")
+	ctx := context.Background()
+	key := orgAcmeP + "/" + orgAcmeW
+	_ = f.st.PutState(ctx, "workflow", key, "k", "acme-doomed")
+	_ = f.st.PutState(ctx, "step", key+"/a", "k", "acme-doomed-step")
+	if r := f.do(f.alice, "DELETE", "/api/workflows/"+orgAcmeW, nil); r.code != 200 {
+		t.Fatalf("alice deleting her own %s: %d %.200s", orgAcmeW, r.code, r.body)
+	}
+	if f.eng.Definitions()[orgAcmeW] != nil || f.eng.Definitions()[key] != nil {
+		t.Errorf("%s is still loaded", orgAcmeW)
+	}
+	wf, _ := f.st.ListState(ctx, "workflow", key)
+	steps, _ := f.st.ListStateByPrefix(ctx, "step", key+"/")
+	if len(wf)+len(steps) != 0 {
+		t.Errorf("the deleted workflow left %d state rows", len(wf)+len(steps))
+	}
+	// globex's workflow of another name is untouched.
+	if f.eng.Definitions()[orgGlobexW] == nil {
+		t.Errorf("globex's workflow went too")
+	}
+}

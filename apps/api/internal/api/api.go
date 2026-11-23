@@ -778,6 +778,15 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	} else {
 		src, err = s.eng.ImportRepo(r.Context(), body.Name, body.Repo, body.Branch)
 	}
+	if err != nil && org != nil {
+		// One answer for every refusal of an organization's create (#189):
+		// the engine's names the STORED name ("acme--y"), and "already
+		// exists" would say a project of that name is there — perhaps one
+		// an operator made before organizations (operators rename those).
+		log.Printf("projects: %s creating %q refused: %v", org.Name, body.Name, err)
+		writeErr(w, 400, errors.New("this project name cannot be used"))
+		return
+	}
 	if err != nil {
 		writeErr(w, 400, err)
 		return

@@ -514,7 +514,19 @@ func (e *Engine) DeleteClassifier(name string) error {
 func (e *Engine) DeleteWorkflow(name string) error {
 	// Where its state lives, read while it is still loaded.
 	keys := e.workflowStateKeys(context.Background(), name)
-	if err := workflow.Delete(e.cfg.WorkflowsDir, name); err != nil {
+	// Deleted from the directory of the project it was loaded from — a
+	// qualified or bare name of an imported project's workflow is its file
+	// there, not one of the platform's own directory.
+	dir, base := e.cfg.WorkflowsDir, name
+	if def := e.Definitions()[name]; def != nil {
+		base = def.Name
+		for _, src := range e.Sources() {
+			if def.Source != "" && src.Name == def.Source && src.Name != templatesSource {
+				dir = src.Dir
+			}
+		}
+	}
+	if err := workflow.Delete(dir, base); err != nil {
 		return err
 	}
 	if err := e.ReloadDefinitions(); err != nil {
@@ -1510,15 +1522,27 @@ func gitRev(ctx context.Context, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// RekeyBoundState moves a bound project's workflows' state from the bare
-// names it was kept under while the project was unbound to the qualified
-// names StateWorkflow reads now that it is bound (#189). Without it the
-// workflows lose sight of their state, and a bare row — which stateProject
-// reads as the default tenant's — would be readable by a person in no
-// organization who owns a workflow of the same name. A bare name another
-// project's workflow shares is not this project's alone, and is left. A key
-// already present under the new name is not overwritten.
+// RekeyBoundState moves a project's workflows' state from the bare names it
+// is kept under while the project is unbound to the qualified names
+// (project/name) StateWorkflow reads once it is bound (#189). It is run
+// BEFORE a project is bound — a failure refuses the binding — and at start
+// for every bound project, which moves rows written before #189. Without it
+// the workflows lose sight of their state, and a bare row, which reads as
+// the default tenant's, would be readable by a person in no organization
+// who owns a workflow of the same name. A bare name another project's
+// workflow shares is not this project's alone, and is left. A key already
+// present under the new name is not overwritten.
 func (e *Engine) RekeyBoundState(ctx context.Context, project string) error {
+	return e.moveProjectState(ctx, project, true)
+}
+
+// UnrekeyState is RekeyBoundState undone: a binding that failed after the
+// state moved puts it back under the bare names an unbound project reads.
+func (e *Engine) UnrekeyState(ctx context.Context, project string) error {
+	return e.moveProjectState(ctx, project, false)
+}
+
+func (e *Engine) moveProjectState(ctx context.Context, project string, toBound bool) error {
 	if e.store == nil {
 		return nil
 	}
@@ -1538,26 +1562,36 @@ func (e *Engine) RekeyBoundState(ctx context.Context, project string) error {
 		}
 		return nil
 	}
-	for k, d := range e.Definitions() {
+	defs := e.Definitions()
+	for k, d := range defs {
 		if d.Source != project || strings.Contains(k, "/") {
 			continue
 		}
-		keys := e.workflowStateKeys(ctx, k)
-		if len(keys) == 0 || keys[0] == k {
-			continue // shared, or the project is not bound
+		shared := false
+		for ok, od := range defs {
+			if od != d && od.Name == d.Name && od.Source != d.Source && e.StateWorkflow(ctx, ok, od.Source) == k {
+				shared = true
+			}
 		}
-		wf, err := e.store.ListState(ctx, model.StateScopeWorkflow, k)
+		if shared {
+			continue
+		}
+		from, to := k, project+"/"+k
+		if !toBound {
+			from, to = to, from
+		}
+		wf, err := e.store.ListState(ctx, model.StateScopeWorkflow, from)
 		if err != nil {
 			return err
 		}
-		if err := move(model.StateScopeWorkflow, wf, k, keys[0]); err != nil {
+		if err := move(model.StateScopeWorkflow, wf, from, to); err != nil {
 			return err
 		}
-		steps, err := e.store.ListStateByPrefix(ctx, model.StateScopeStep, k+"/")
+		steps, err := e.store.ListStateByPrefix(ctx, model.StateScopeStep, from+"/")
 		if err != nil {
 			return err
 		}
-		if err := move(model.StateScopeStep, steps, k+"/", keys[0]+"/"); err != nil {
+		if err := move(model.StateScopeStep, steps, from+"/", to+"/"); err != nil {
 			return err
 		}
 	}
