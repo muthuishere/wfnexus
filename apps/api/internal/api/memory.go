@@ -2,7 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+
+	"github.com/muthuishere/wfnexus/apps/api/internal/engine"
 )
 
 // Workflow memory (engine/memory.go): the workflow's toolnexus memory home —
@@ -83,8 +86,15 @@ func (s *Server) deleteMemoryFile(w http.ResponseWriter, r *http.Request) {
 // dreamWorkflowMemory runs one dream pass now (synchronously).
 func (s *Server) dreamWorkflowMemory(w http.ResponseWriter, r *http.Request) {
 	res, err := s.eng.Dream(r.Context(), urlName(r, "name"), s.memoryProject(r))
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "result": res})
+	var failed *engine.DreamFailed
+	switch {
+	case errors.As(err, &failed):
+		// The model's own reply: meant for the caller.
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": failed.Error(), "result": res})
+		return
+	case err != nil:
+		// Store text, server paths, provider setup: logged, never sent.
+		writeInternal(w, http.StatusBadGateway, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

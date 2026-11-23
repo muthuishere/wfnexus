@@ -1172,7 +1172,8 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	}
 	run, err := s.store.GetRun(r.Context(), id)
 	if err != nil {
-		writeErr(w, 404, err)
+		// Never the store's text: any signed-in reader can ask for any id.
+		writeFixed(w, 404, "run not found", err)
 		return
 	}
 	// A store error here used to be discarded, and the run was then answered

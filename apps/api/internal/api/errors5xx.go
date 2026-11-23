@@ -38,11 +38,23 @@ func newRequestID() string {
 
 // writeInternal answers a 5xx: generic to the client, the detail to the log.
 func writeInternal(w http.ResponseWriter, code int, err error) {
+	writeFixed(w, code, errInternal, err)
+}
+
+// writeFixed answers with a message written for the caller, never the error's
+// own text, and logs that text with the request id. For a 4xx whose cause is
+// the store (not found, a conflict) or anything else the caller must not read.
+func writeFixed(w http.ResponseWriter, code int, msg string, err error) {
+	id := requestIDOf(w)
+	log.Printf("api: %d request %s: %v", code, id, err)
+	writeJSON(w, code, map[string]any{"error": msg, "requestId": id})
+}
+
+func requestIDOf(w http.ResponseWriter) string {
 	id := w.Header().Get(requestIDHeader)
 	if id == "" {
 		id = newRequestID()
 		w.Header().Set(requestIDHeader, id)
 	}
-	log.Printf("api: %d request %s: %v", code, id, err)
-	writeJSON(w, code, map[string]any{"error": errInternal, "requestId": id})
+	return id
 }
