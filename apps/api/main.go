@@ -155,6 +155,14 @@ func main() {
 	// Which database runs is one line of config, exactly like the artifact
 	// store below: a laptop gets a SQLite file it can delete, a deployment gets
 	// Postgres. The queries are the same either way.
+	// Supplied first-admin credentials (#37) are checked BEFORE the database
+	// is opened or migrated: a bad value on a fresh install exits non-zero
+	// leaving nothing behind (no database file, no schema). On an install
+	// that already has users they are ignored (finishBootstrap).
+	bootSupplied, bootCreds, bootErr := prepareBootstrap()
+	if bootErr != nil && bootstrapDatabaseIsFresh(ctx, cfg.StorageDriver, cfg.DatabaseURL) {
+		log.Fatal(bootErr)
+	}
 	st, err := openStorage(ctx, cfg.StorageDriver, cfg.DatabaseURL)
 	if err != nil {
 		log.Fatal(err)
@@ -172,7 +180,7 @@ func main() {
 
 	// Supplied first-admin credentials (#37): create the administrator and
 	// exit 0 — a one-off run, before anything here can reach a network.
-	if done, err := bootstrapSupplied(ctx, st); err != nil {
+	if done, err := finishBootstrap(ctx, st, bootSupplied, bootCreds, bootErr); err != nil {
 		log.Fatal(err)
 	} else if done {
 		return

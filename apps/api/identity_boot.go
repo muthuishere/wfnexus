@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/mail"
 	"os"
 	"regexp"
 	"strings"
@@ -105,13 +106,33 @@ Terminals sign in with `+"`wfx login --url http://%s`"+`, approved from that bro
 // A database that has users: the credentials are ignored and the server
 // starts as usual.
 func bootstrapSupplied(ctx context.Context, st *store.Store) (bool, error) {
+	supplied, creds, credErr := prepareBootstrap()
+	return finishBootstrap(ctx, st, supplied, creds, credErr)
+}
+
+// prepareBootstrap takes the variables out of the environment and checks
+// them — the user name's form, the password file's presence, readability
+// and content — touching no database. main runs it BEFORE the database is
+// opened or migrated, so a bad value on a fresh install leaves nothing
+// behind (no database file). supplied is nil when no password was given.
+func prepareBootstrap() (*suppliedBootstrap, *bootstrapCredentials, error) {
 	supplied := takeBootstrapEnv()
+	if supplied == nil {
+		return nil, nil, nil
+	}
+	creds, err := supplied.read()
+	return supplied, creds, err
+}
+
+// finishBootstrap acts on what prepareBootstrap found, against the database:
+// the user count FIRST — on an install that has users the credentials mean
+// nothing, and a bad or leftover value (a _FILE naming a file that is gone)
+// must not stop it booting — then, on one with none (fresh, or migrated with
+// no users), the credentials' error or the administrator.
+func finishBootstrap(ctx context.Context, st *store.Store, supplied *suppliedBootstrap, creds *bootstrapCredentials, credErr error) (bool, error) {
 	if supplied == nil {
 		return false, nil
 	}
-	// The user count FIRST: on an install that has users the variables mean
-	// nothing, so they are not read or checked at all — a leftover _FILE
-	// naming a file that is gone must not stop a running install booting.
 	n, err := st.CountUsers(ctx)
 	if err != nil {
 		return false, fmt.Errorf("identity: %w", err)
@@ -120,11 +141,30 @@ func bootstrapSupplied(ctx context.Context, st *store.Store) (bool, error) {
 		log.Printf("auth: bootstrap admin credentials ignored: this install already has users")
 		return false, nil
 	}
-	creds, err := supplied.read()
-	if err != nil {
-		return false, err
+	if credErr != nil {
+		return false, credErr
 	}
 	return createSuppliedAdmin(ctx, st, creds)
+}
+
+// bootstrapDatabaseIsFresh says whether the install has no users yet, WITHOUT
+// creating or migrating anything: a SQLite file that does not exist is
+// fresh (and is not opened, which would create it); otherwise the database
+// is opened as it is and its users counted, a missing users table counting
+// as none. Any doubt is "fresh", so a bad value stops the boot.
+func bootstrapDatabaseIsFresh(ctx context.Context, driver, dsn string) bool {
+	if plainPath(driver, dsn) {
+		if _, err := os.Stat(dsn); err != nil {
+			return true
+		}
+	}
+	st, err := openDB(ctx, driver, dsn)
+	if err != nil {
+		return true
+	}
+	defer st.Close()
+	n, err := st.CountUsers(ctx)
+	return err != nil || n == 0
 }
 
 // The supplied first-admin credentials (#37). The password comes from a file
@@ -141,10 +181,30 @@ type bootstrapCredentials struct {
 	password string
 }
 
-// bootstrapUserName is a legal administrator name: a letter or digit, then
-// letters, digits, dot, dash or underscore, at most 64. No "@": that is how
-// a sign-in through a provider names its accounts ("bob@sso").
+// bootstrapUserName is a legal plain administrator name: a letter or digit,
+// then letters, digits, dot, dash or underscore, at most 64.
 var bootstrapUserName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// bootstrapEmail is the bare-address shape an administrator may also be
+// named by (the owner's accounts are email addresses): no spaces, quotes,
+// angle brackets or comments, one "@", at most 254 characters.
+var bootstrapEmail = regexp.MustCompile(`^[^\s"<>(),;:@\\]+@[^\s"<>(),;:@\\]+$`)
+
+// legalBootstrapUser: a plain name, or a valid bare email address. An email
+// name is a LOCAL account with a password; it is never taken for an
+// external identity, which is matched by (provider, subject) and never by
+// name, and whose generated name "<username>@<provider>" cannot take a name
+// that is already in use.
+func legalBootstrapUser(name string) bool {
+	if bootstrapUserName.MatchString(name) {
+		return true
+	}
+	if len(name) > 254 || !bootstrapEmail.MatchString(name) {
+		return false
+	}
+	a, err := mail.ParseAddress(name)
+	return err == nil && a.Name == "" && a.Address == name
+}
 
 // suppliedBootstrap is what the variables said, before anything is read.
 type suppliedBootstrap struct {
@@ -190,8 +250,8 @@ func (b *suppliedBootstrap) read() (*bootstrapCredentials, error) {
 	if user == "" {
 		user = "admin"
 	}
-	if !bootstrapUserName.MatchString(user) {
-		return nil, fmt.Errorf("identity: %s is not a legal user name (letters, digits, dot, dash, underscore; at most 64)", envBootstrapUser)
+	if !legalBootstrapUser(user) {
+		return nil, fmt.Errorf("identity: %s is not a legal user name (letters, digits, dot, dash, underscore, at most 64; or an email address)", envBootstrapUser)
 	}
 	return &bootstrapCredentials{user: user, password: password}, nil
 }

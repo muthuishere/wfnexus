@@ -214,10 +214,24 @@ func TestBootstrapDefaultPathUnchanged(t *testing.T) {
 
 func TestBootstrapUserNameIsValidated(t *testing.T) {
 	st := bootStore(t)
-	err, _ := bootRun(t, st, map[string]string{envBootstrapPassword: bootValue, envBootstrapUser: "bob@sso"})
+	err, _ := bootRun(t, st, map[string]string{envBootstrapPassword: bootValue, envBootstrapUser: "bad name"})
 	if err == nil || strings.Contains(err.Error(), bootValue) {
 		t.Errorf("an illegal user name: %v", err)
 	}
+}
+
+// runMain runs the real server entry point (this test binary re-run with
+// WFX_TEST_RUN_MAIN) in home, on a SQLite file there, with env; it returns
+// the output and whether it exited 0.
+func runMain(t *testing.T, home string, env ...string) (string, bool) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestBootstrapOneOffRunExitsZero$")
+	cmd.Env = append(os.Environ(),
+		"WFX_TEST_RUN_MAIN=1", "HOME="+home, "WFX_ROOT="+home,
+		"WFX_STORAGE_DRIVER=sqlite", "DATABASE_URL="+filepath.Join(home, "wfnexus.db"), "WFX_ADDR=:8090")
+	cmd.Env = append(cmd.Env, env...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err == nil
 }
 
 // The one-off run is the real binary: with supplied credentials on a fresh
@@ -228,26 +242,96 @@ func TestBootstrapOneOffRunExitsZero(t *testing.T) {
 		return
 	}
 	home := t.TempDir()
-	db := filepath.Join(home, "wfnexus.db")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestBootstrapOneOffRunExitsZero$")
-	cmd.Env = append(os.Environ(),
-		"WFX_TEST_RUN_MAIN=1", "HOME="+home, "WFX_ROOT="+home,
-		"WFX_STORAGE_DRIVER=sqlite", "DATABASE_URL="+db, "WFX_ADDR=:8090",
-		envBootstrapPassword+"="+bootValue, envBootstrapUser+"=ops")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("the one-off run did not exit 0: %v\n%s", err, out)
+	out, ok := runMain(t, home, envBootstrapPassword+"="+bootValue, envBootstrapUser+"=ops")
+	if !ok {
+		t.Fatalf("the one-off run did not exit 0:\n%s", out)
 	}
-	if !strings.Contains(string(out), "admin created from the supplied bootstrap credentials (user ops); restart to serve") ||
-		strings.Contains(string(out), bootValue) {
+	if !strings.Contains(out, "admin created from the supplied bootstrap credentials (user ops); restart to serve") ||
+		strings.Contains(out, bootValue) {
 		t.Errorf("the one-off run's output: %s", out)
 	}
-	st, err := store.Open(context.Background(), "sqlite", db)
+	st, err := store.Open(context.Background(), "sqlite", filepath.Join(home, "wfnexus.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	if u, err := st.UserByName(context.Background(), "ops"); err != nil || u.Role != api.RoleSuperadmin || u.MustChange {
 		t.Errorf("the admin the one-off run made: %+v %v", u, err)
+	}
+}
+
+// A bad value on a fresh install exits non-zero and creates nothing: no
+// database file, no schema.
+func TestBootstrapBadValueOnAFreshInstallCreatesNothing(t *testing.T) {
+	for _, c := range []struct {
+		what string
+		env  []string
+	}{
+		{"an illegal user name", []string{envBootstrapPassword + "=" + bootValue, envBootstrapUser + "=bad name"}},
+		{"a missing password file", []string{envBootstrapPasswordFile + "=/nonexistent/admin-password"}},
+		{"an empty password", []string{envBootstrapPassword + "="}},
+	} {
+		home := t.TempDir()
+		out, ok := runMain(t, home, c.env...)
+		if ok {
+			t.Errorf("%s: the run exited 0:\n%s", c.what, out)
+		}
+		if _, err := os.Stat(filepath.Join(home, "wfnexus.db")); err == nil {
+			t.Errorf("%s: a database file was created", c.what)
+		}
+		if strings.Contains(out, bootValue) || strings.Contains(out, "bad name") {
+			t.Errorf("%s: the value is in the output", c.what)
+		}
+	}
+}
+
+// Prod's state after a failed first try: a migrated database with no users.
+// A run with good credentials creates the admin there.
+func TestBootstrapOnASchemaOnlyDatabaseCreatesTheAdmin(t *testing.T) {
+	home := t.TempDir()
+	db := filepath.Join(home, "wfnexus.db")
+	if err := store.Migrate("sqlite", db); err != nil {
+		t.Fatal(err)
+	}
+	out, ok := runMain(t, home, envBootstrapPassword+"="+bootValue, envBootstrapUser+"=owner@example.test")
+	if !ok {
+		t.Fatalf("the run on a schema-only database did not exit 0:\n%s", out)
+	}
+	st, err := store.Open(context.Background(), "sqlite", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if u, err := st.UserByName(context.Background(), "owner@example.test"); err != nil || u.Role != api.RoleSuperadmin {
+		t.Errorf("no admin on the schema-only database: %+v %v", u, err)
+	}
+}
+
+// An email address is a legal admin name, and that admin signs in with it
+// like anyone: the browser form and the CLI (client "cli") alike.
+func TestBootstrapEmailAdminSignsIn(t *testing.T) {
+	const email = "first.last+ops@example.test"
+	st := bootStore(t)
+	if err, out := bootRun(t, st, map[string]string{envBootstrapPassword: bootValue, envBootstrapUser: email}); err != nil {
+		t.Fatalf("an email admin: %v %s", err, out)
+	}
+	if code, body := bootSignIn(t, st, email, bootValue); code != 200 || strings.Contains(body, `"mustChange":true`) {
+		t.Errorf("the email admin's sign-in: %d %s", code, body)
+	}
+	const addr = ":8090"
+	eng := engine.New(config.Config{Addr: addr, WorkDir: t.TempDir()}, st, nil, map[string]*workflow.Definition{}, skills.Load(), nil)
+	h := api.New(eng, st, nil, addr, "", nil)
+	raw, _ := json.Marshal(map[string]string{"username": email, "password": bootValue, "client": "cli"})
+	req := httptest.NewRequest("POST", "/api/auth/password", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "token") {
+		t.Errorf("the CLI sign-in as %s: %d %s", email, w.Code, w.Body)
+	}
+	for _, bad := range []string{"a b@example.test", `"x"@example.test`, "Name <x@example.test>", "x@@example.test", "@example.test", "x@", strings.Repeat("a", 250) + "@ex.test"} {
+		if legalBootstrapUser(bad) {
+			t.Errorf("%q passed as a user name", bad)
+		}
 	}
 }
