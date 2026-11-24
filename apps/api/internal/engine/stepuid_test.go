@@ -190,3 +190,36 @@ func TestOnlyTheHelpersOwnRefusalCounts(t *testing.T) {
 		t.Fatal("success read as a refusal")
 	}
 }
+
+// An organization's `${VAR}` reads its own env only; the default tenant
+// still reads this process's, as before.
+func TestAnOrganizationsEnvReferencesNeverReadTheProcess(t *testing.T) {
+	t.Setenv("WFX_TEST_SERVER_ONLY", "server-secret")
+	env := map[string]string{"A": "${WFX_TEST_SERVER_ONLY}"}
+	if got, err := resolveStepEnv(env, true); err == nil || strings.Contains(strings.Join(got, ","), "server-secret") {
+		t.Fatalf("isolated: %v %v", got, err)
+	}
+	own := map[string]string{"TOKEN": "own-value", "A": "Bearer ${TOKEN}"}
+	if got, err := resolveStepEnv(own, true); err != nil || strings.Join(got, ",") != "A=Bearer own-value,TOKEN=own-value" {
+		t.Fatalf("isolated, own name: %v %v", got, err)
+	}
+	if got, err := resolveStepEnv(env, false); err != nil || strings.Join(got, ",") != "A=server-secret" {
+		t.Fatalf("default tenant: %v %v", got, err)
+	}
+}
+
+func TestOrgPathSeesThroughLinksIntoTheStepRoot(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "run")
+	if err := os.Symlink(filepath.Join(stepexec.StepRoot, "r1"), link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(stepexec.StepRoot, "r1", "repo"), filepath.Join(link, "repo"), link} {
+		if !orgPath(p) {
+			t.Errorf("%s: not seen as an organization's", p)
+		}
+	}
+	if orgPath(dir) || orgPath("") || orgPath("/var/lib/wfx-stepsX/r") {
+		t.Error("a path outside the step root was taken for an organization's")
+	}
+}

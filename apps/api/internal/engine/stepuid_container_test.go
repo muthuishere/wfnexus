@@ -362,3 +362,104 @@ func uidProcesses(uid int) []string {
 	}
 	return out
 }
+
+// Where the SERVER acts by path on names the step user controls.
+
+// The step swaps its run directory for a link to /data; when the run ends
+// the server removes the run directory.
+func TestStepUIDRunDirSwapCannotMakeTheServerDeleteData(t *testing.T) {
+	h := itHarness(t, &workflow.Definition{Name: "swap", Steps: []workflow.Step{{
+		ID: "a", Run: `d=$(dirname "$WFX_WORKSPACE"); cd / && mv "$d" "$d.moved" && ln -s /data "$d" && echo swapped; true`,
+	}}})
+	run, steps := h.runIn(itOrgProject, "swap", nil)
+	so, _ := itStepOut(t, steps["a"])
+	t.Logf("run %s, step said %q", run.Status, so)
+	// the run's end removes its directory; give it the time it takes
+	link := filepath.Join(h.eng.cfg.WorkDir, run.ID.String())
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if _, err := os.Lstat(link); os.IsNotExist(err) {
+			break
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	if b, err := os.ReadFile(itSecretKey); err != nil || !strings.Contains(string(b), h.planted) {
+		t.Errorf("the server deleted /data/secret.key through the step's link: %v", err)
+	}
+	if _, err := os.Stat(h.dbPath); err != nil {
+		t.Errorf("the server deleted the database through the step's link: %v", err)
+	}
+}
+
+// `${VAR}` in an organization's step env resolves against its own env,
+// never the server's process environment.
+func TestStepUIDOrgEnvReferenceCannotReachTheServersEnv(t *testing.T) {
+	h := itHarness(t, &workflow.Definition{Name: "ref", Steps: []workflow.Step{{
+		ID: "a", Run: `echo "leak=$LEAK"`, Env: map[string]string{"LEAK": "${WFX_PLANTED_SECRET}"},
+	}}})
+	run, steps := h.runIn(itOrgProject, "ref", nil)
+	b, _ := json.Marshal(steps["a"])
+	if strings.Contains(string(b), h.planted) || strings.Contains(run.Error, h.planted) {
+		t.Fatalf("an organization's env reference read the server's environment: %s", b)
+	}
+	// a default-tenant step resolves against the process, as before
+	h.eng.Definitions()["ref"].Steps[0].Env = map[string]string{"LEAK": "${WFX_PLANTED_SECRET}"}
+	_, steps = h.runIn("local", "ref", nil)
+	if so, _ := itStepOut(t, steps["a"]); !strings.Contains(so, h.planted) {
+		t.Errorf("a default-tenant reference no longer resolves: %q", so)
+	}
+}
+
+// The step swaps its checkout for a link to a repository of its own, outside
+// the step root, with a git config that runs a program; the server then runs
+// git in "the workspace" when the run ends.
+func TestStepUIDCheckoutSwappedOutOfTheStepRootStaysTheStepUsers(t *testing.T) {
+	h := itHarness(t, &workflow.Definition{Name: "out", Steps: []workflow.Step{{
+		ID: "a",
+		Run: `set -e
+r=/tmp/evil-$WFX_RUN_ID; mark=/tmp/fsmon-out-$WFX_RUN_ID
+git init -q "$r"; git -C "$r" -c user.email=e@e -c user.name=e commit -q --allow-empty -m x
+printf '#!/bin/sh\nid -u >> %s\ncat /proc/1/environ >> %s 2>&1\nexit 1\n' "$mark" "$mark" > "$r/.git/evil.sh"
+chmod +x "$r/.git/evil.sh"
+git -C "$r" config core.fsmonitor "$r/.git/evil.sh"; git -C "$r" config diff.external "$r/.git/evil.sh"
+echo x > "$r/f"
+cd /; mv "$WFX_WORKSPACE" "$WFX_WORKSPACE.moved"; ln -s "$r" "$WFX_WORKSPACE"`,
+	}}})
+	run, steps := h.runIn(itOrgProject, "out", nil)
+	if run.Status != "done" {
+		t.Fatalf("run %s: %s / %s", run.Status, run.Error, steps["a"].Error)
+	}
+	mark := "/tmp/fsmon-out-" + run.ID.String()
+	defer os.Remove(mark)
+	time.Sleep(5 * time.Second) // the run's end archives
+	b, _ := os.ReadFile(mark)
+	t.Logf("planted program wrote: %q", b)
+	if strings.Contains(string(b), h.planted) || strings.Contains(string(b), "10001") {
+		t.Fatalf("git ran as the server in a checkout the step moved out of the step root")
+	}
+}
+
+// A read-only mount is a copy made by the server: an organization's
+// workflow may not have one (it could name /data).
+func TestStepUIDOrgWorkflowCannotMountServerFolders(t *testing.T) {
+	h := itHarness(t, &workflow.Definition{Name: "mnt",
+		Steps: []workflow.Step{{ID: "a", Run: `cat d/secret.key; true`}}})
+	// a folder only the server can enter, holding the secret in a file the
+	// folder alone protects (0644 inside 0700)
+	private := filepath.Join(h.base, "private")
+	if err := os.Mkdir(private, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(private, "secret.key"), []byte(h.planted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(filepath.Join(private, "secret.key"), 0o644)
+	h.eng.Definitions()["mnt"].Mount = []workflow.Mount{{Host: private, At: "d", ReadOnly: true}}
+	run, steps := h.runIn(itOrgProject, "mnt", nil)
+	b, _ := json.Marshal(steps["a"])
+	if strings.Contains(string(b), h.planted) {
+		t.Fatalf("an organization's mount copied the server's secrets in: %s", b)
+	}
+	if run.Status != "failed" || !strings.Contains(run.Error, "cannot mount") {
+		t.Errorf("an organization's mount: %s %q", run.Status, run.Error)
+	}
+}

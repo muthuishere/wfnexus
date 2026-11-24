@@ -31,7 +31,7 @@ func itRunDir(t *testing.T, h *itEnv) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { removeOrgRunDir(filepath.Join(h.eng.cfg.WorkDir, id.String())) })
+	t.Cleanup(func() { h.eng.removeOrgRunDir(filepath.Join(h.eng.cfg.WorkDir, id.String())) })
 	return dir
 }
 
