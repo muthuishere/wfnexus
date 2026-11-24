@@ -79,7 +79,7 @@ func byokFixture(t *testing.T, srv *byokServer) *orgFixture {
 				"kind": "http", "baseUrl": srv.URL + "/llm", "model": "m", "style": "openai", "apiKeyEnv": byokKeyEnv},
 			// An agent CLI that writes the environment it was given to $DUMP_TO.
 			"printenv": map[string]any{"kind": "cli",
-				"command": []string{"sh", "-c", `env > "$DUMP_TO"; echo '{}'`, "{{prompt}}"}},
+				"command": []string{"sh", "-c", `env > "$DUMP_TO"; chmod 644 "$DUMP_TO"; echo '{}'`, "{{prompt}}"}},
 		},
 		"classifiers": map[string]any{"jev": map[string]any{
 			"baseUrl": srv.URL + "/jev", "model": "m", "apiKeyEnv": byokJevKeyEnv}},
@@ -417,9 +417,10 @@ func testByokOrgProcessesStartFromAnAllowlist(t *testing.T) {
 		t.Setenv(k, v)
 	}
 	f := byokFixture(t, srv)
-	// An organization's step runs as the step user (hosted #41), which
+	// An organization's step runs as its run's uid (hosted #41, #42), which
 	// cannot write into this process's private temp dirs: the dumps go to
-	// a directory it may write.
+	// a directory it may write, and it opens them for this test to read
+	// (its umask is 077).
 	dir, err := os.MkdirTemp("", "byok-dump-")
 	if err != nil {
 		t.Fatal(err)
@@ -430,7 +431,7 @@ func testByokOrgProcessesStartFromAnAllowlist(t *testing.T) {
 	}
 	for _, c := range []struct{ project, name string }{{orgAcmeP, "env-acme"}, {orgSoloP, "env-solo"}} {
 		orgYAML(t, f.dirs[c.project], c.name+"-agent.yaml", "name: "+c.name+"-agent\nsteps:\n  - id: a\n    provider: printenv\n    prompt: hi\n    max_attempts: 1\n    env:\n      DUMP_TO: "+filepath.Join(dir, c.name+"-agent.env")+"\n    output_schema:\n      type: object\n")
-		orgYAML(t, f.dirs[c.project], c.name+"-shell.yaml", "name: "+c.name+"-shell\nsteps:\n  - id: sh\n    run: env > "+filepath.Join(dir, c.name+"-shell.env")+"\n")
+		orgYAML(t, f.dirs[c.project], c.name+"-shell.yaml", "name: "+c.name+"-shell\nsteps:\n  - id: sh\n    run: env > "+filepath.Join(dir, c.name+"-shell.env")+" && chmod 644 "+filepath.Join(dir, c.name+"-shell.env")+"\n")
 	}
 	if err := f.eng.ReloadDefinitions(); err != nil {
 		t.Fatal(err)

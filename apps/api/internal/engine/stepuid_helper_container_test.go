@@ -12,11 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
-	tn "github.com/muthuishere/toolnexus/golang"
 	"github.com/muthuishere/wfnexus/agentadapter"
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/catalog"
@@ -33,6 +33,16 @@ func itRunDir(t *testing.T, h *itEnv) string {
 	}
 	t.Cleanup(func() { h.eng.removeOrgRunDir(filepath.Join(h.eng.cfg.WorkDir, id.String())) })
 	return dir
+}
+
+// itRunUID is the uid a run directory was given.
+func itRunUID(t *testing.T, dir string) string {
+	t.Helper()
+	uid, err := runUID(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strconv.Itoa(uid)
 }
 
 // helper runs wfx-stepexec directly, as the server, with env as ITS OWN
@@ -79,37 +89,65 @@ func TestStepUIDHelperIsInstalledAndChecked(t *testing.T) {
 	if _, err := h.eng.orgExec(); err == nil || !strings.Contains(err.Error(), "readable by the step user") {
 		t.Fatalf("org steps allowed with /data 0755: %v", err)
 	}
+	_ = os.Chmod(itSecretKey, 0o600)
+	// An API bound to loopback asks no credentials: refused while
+	// organizations' steps share the machine.
+	h.eng.cfg.Addr = "127.0.0.1:8090"
+	if _, err := h.eng.orgExec(); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("org steps allowed with a loopback-only API: %v", err)
+	}
+	h.eng.cfg.Addr = ":8090"
 }
 
 func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 	h := itHarness(t)
 	wd := itRunDir(t, h)
+	u := itRunUID(t, wd)
+	run := func(env []string, args ...string) (int, string) {
+		t.Helper()
+		return helper(t, env, append([]string{"--uid", u}, args...)...)
+	}
 	id := []string{"/bin/sh", "-c", "id -u; id -g; id -G"}
+	// 0. The uid: only the compiled range, whatever the mode.
+	for _, bad := range []string{"0", "10001", "10002", "19999", "30000", "-1", "+20000", "020000", "65534", "4294967296"} {
+		for _, args := range [][]string{
+			append([]string{"--uid", bad, "--workdir", wd, "--"}, id...),
+			{"--uid", bad, "--init", "x-" + itRand(t)},
+			{"--uid", bad, "--kill"},
+		} {
+			if code, out := helper(t, nil, args...); code != stepexec.ExitUID {
+				t.Errorf("%v: exit %d %q, want %d", args[:3], code, out, stepexec.ExitUID)
+			}
+		}
+	}
+	if code, out := helper(t, nil, append([]string{"--workdir", wd, "--"}, id...)...); code != stepexec.ExitUID {
+		t.Errorf("no --uid: exit %d %q", code, out)
+	}
 	// 1. Its own environment cannot steer it: whatever a caller puts there,
 	//    the child is 10002 and sees none of it.
-	code, out := helper(t, []string{"UID=0", "EUID=0", "USER=root", "WFX_STEP_UID=0", "WFX_STEP_UID=10001", "LD_PRELOAD=/nonexistent.so", "HOME=/root"},
+	code, out := run([]string{"UID=0", "EUID=0", "USER=root", "WFX_STEP_UID=0", "WFX_STEP_UID=10001", "LD_PRELOAD=/nonexistent.so", "HOME=/root"},
 		append([]string{"--workdir", wd, "--"}, id...)...)
-	if code != 0 || out != "10002\n10002\n10002\n" {
+	if code != 0 || out != u+"\n"+u+"\n"+u+"\n" {
 		t.Errorf("env-steered helper: exit %d %q", code, out)
 	}
-	code, out = helper(t, []string{"SECRET_IN_HELPER_ENV=leak"}, "--workdir", wd, "--", "/bin/sh", "-c", "printenv")
+	code, out = run([]string{"SECRET_IN_HELPER_ENV=leak"}, "--workdir", wd, "--", "/bin/sh", "-c", "printenv")
 	if code != 0 || strings.Contains(out, "leak") {
 		t.Errorf("the helper passed its own environment on: exit %d %q", code, out)
 	}
 	// 2. argv cannot name a user; anything but its own flags is refused.
 	for _, args := range [][]string{
-		append([]string{"--uid", "0", "--workdir", wd, "--"}, id...),
+		append([]string{"--uid", "0", "--workdir", wd, "--"}, id...), // a second --uid
 		append([]string{"--user", "wfx", "--workdir", wd, "--"}, id...),
 		append([]string{"-u", "0", "--workdir", wd, "--"}, id...),
 	} {
-		if code, out := helper(t, nil, args...); code != stepexec.ExitUsage {
+		if code, out := run(nil, args...); code != stepexec.ExitUsage {
 			t.Errorf("%v: exit %d %q, want %d", args[:2], code, out, stepexec.ExitUsage)
 		}
 	}
 	// 3. targets
 	link := filepath.Join(wd, "bash")
-	if err := os.Symlink("/usr/local/bin/wfx-server", link); err != nil {
-		t.Fatal(err)
+	if code, out := run(nil, "--workdir", wd, "--", "/bin/sh", "-c", "ln -s /usr/local/bin/wfx-server bash"); code != 0 {
+		t.Fatalf("link: %d %s", code, out)
 	}
 	for _, c := range []struct {
 		argv []string
@@ -125,10 +163,10 @@ func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 		{[]string{"./bash", "-c", "id"}, stepexec.ExitTargetRelative},
 		{[]string{"/bin/../bin/bash", "-c", "id"}, stepexec.ExitTargetRelative},
 	} {
-		code, out := helper(t, nil, append([]string{"--workdir", wd, "--"}, c.argv...)...)
+		code, out := run(nil, append([]string{"--workdir", wd, "--"}, c.argv...)...)
 		if c.argv[0] == "/bin/su" {
 			// /bin/su is a busybox applet link: allowed as busybox, and
-			// busybox su as 10002 with no_new_privs cannot become anyone.
+			// busybox su as a run uid with no_new_privs cannot become anyone.
 			if strings.Contains(out, "uid=0") || strings.Contains(out, "uid=10001") {
 				t.Errorf("su through busybox changed user: %q", out)
 			}
@@ -138,16 +176,22 @@ func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 			t.Errorf("%v: exit %d %q, want %d", c.argv, code, out, c.want)
 		}
 	}
-	// 4. work dirs: outside the step root, the step root itself, owned by
-	//    the server, through a symlink out.
-	serverOwned := filepath.Join(stepexec.StepRoot, "made-by-server-"+itRand(t))
-	if err := os.Mkdir(serverOwned, 0o770); err != nil {
+	// 4. work dirs: outside the step root, the step root itself, another
+	//    run's, through a symlink out. (The server cannot even make a
+	//    directory in the step root: it is root's, 0711.)
+	if err := os.Mkdir(filepath.Join(stepexec.StepRoot, "made-by-server-"+itRand(t)), 0o770); err == nil {
+		t.Errorf("the server made a directory in the step root")
+	}
+	other := itRunDir(t, h)
+	if itRunUID(t, other) == u {
+		t.Fatalf("two live runs share uid %s", u)
+	}
+	out1 := filepath.Join(other, "out")
+	if _, err := h.eng.orgExecFor(other); err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(serverOwned)
-	out1 := filepath.Join(wd, "out")
-	if err := os.Symlink("/data", out1); err != nil {
-		t.Fatal(err)
+	if code, out := helper(t, nil, "--uid", itRunUID(t, other), "--workdir", other, "--", "/bin/sh", "-c", "ln -s /data out"); code != 0 {
+		t.Fatalf("link: %d %s", code, out)
 	}
 	for _, c := range []struct {
 		wd   string
@@ -158,9 +202,9 @@ func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 		{stepexec.StepRoot, stepexec.ExitWorkdir},
 		{out1, stepexec.ExitWorkdir},
 		{"relative", stepexec.ExitWorkdir},
-		{serverOwned, stepexec.ExitWorkdirOwner},
+		{other, stepexec.ExitWorkdirOwner}, // another run's, with this run's uid
 	} {
-		if code, out := helper(t, nil, append([]string{"--workdir", c.wd, "--"}, id...)...); code != c.want {
+		if code, out := run(nil, append([]string{"--workdir", c.wd, "--"}, id...)...); code != c.want {
 			t.Errorf("workdir %s: exit %d %q, want %d", c.wd, code, out, c.want)
 		}
 	}
@@ -169,7 +213,7 @@ func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 	if err := os.WriteFile(priv, []byte("A=1\x00"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, out := helper(t, nil, "--env-file", priv, "--workdir", wd, "--", "/bin/sh", "-c", "printenv A"); code != 0 || out != "1\n" {
+	if code, out := run(nil, "--env-file", priv, "--workdir", wd, "--", "/bin/sh", "-c", "printenv A"); code != 0 || out != "1\n" {
 		t.Errorf("a private env file: exit %d %q", code, out)
 	}
 	open := filepath.Join(h.base, "env-open")
@@ -191,7 +235,7 @@ func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 		{"relative.env", stepexec.ExitEnvFile},
 		{bad, stepexec.ExitEnvEntry},
 	} {
-		code, out := helper(t, nil, "--env-file", c.path, "--workdir", wd, "--", "/bin/sh", "-c", "env")
+		code, out := run(nil, "--env-file", c.path, "--workdir", wd, "--", "/bin/sh", "-c", "env")
 		if code != c.want {
 			t.Errorf("env file %s: exit %d %q, want %d", c.path, code, out, c.want)
 		}
@@ -201,7 +245,7 @@ func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 	}
 	// 6. --init cannot reach outside the step root
 	for _, name := range []string{"../data", "a/b", ".", ".."} {
-		if code, out := helper(t, nil, "--init", name); code != stepexec.ExitInit {
+		if code, out := run(nil, "--init", name); code != stepexec.ExitInit {
 			t.Errorf("--init %q: exit %d %q", name, code, out)
 		}
 	}
@@ -213,7 +257,7 @@ func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 	defer f.Close()
 	// both through the supervisor and straight into the child stage
 	for _, pre := range [][]string{nil, {"--child-stage"}} {
-		args := append(append([]string{}, pre...), "--workdir", wd, "--", "/bin/sh", "-c", "ls /proc/self/fd; cat <&3")
+		args := append(append([]string{}, pre...), "--uid", u, "--workdir", wd, "--", "/bin/sh", "-c", "ls /proc/self/fd; cat <&3")
 		c := exec.Command(stepexec.HelperPath, args...)
 		c.ExtraFiles = []*os.File{f}
 		b, _ := c.CombinedOutput()
@@ -227,7 +271,8 @@ func TestStepUIDHelperCannotBeMadeToRunAsTheServerOrRoot(t *testing.T) {
 func TestStepUIDAgentCLIAndBashToolRunAsTheStepUser(t *testing.T) {
 	h := itHarness(t)
 	wd := itRunDir(t, h)
-	org, err := h.eng.orgExec()
+	u := itRunUID(t, wd)
+	org, err := h.eng.orgExecFor(wd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +288,7 @@ func TestStepUIDAgentCLIAndBashToolRunAsTheStepUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cli: %v", err)
 	}
-	if !strings.HasPrefix(reply, "10002") || strings.Contains(reply, h.planted) || !strings.Contains(reply, "STEP_VAR=given") {
+	if !strings.HasPrefix(reply, u+"\n") || strings.Contains(reply, h.planted) || !strings.Contains(reply, "STEP_VAR=given") {
 		t.Errorf("agent CLI as the step user: %q", reply)
 	}
 
@@ -252,39 +297,47 @@ func TestStepUIDAgentCLIAndBashToolRunAsTheStepUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer drop()
-	tk, err := h.eng.buildToolkit(withOrgShell(context.Background(), sh), "t", nil, []string{"bash", "read"}, nil)
+	all := []string{"bash", "read", "write", "edit", "glob", "grep", "apply_patch", "webfetch", "todowrite"}
+	tk, err := h.eng.buildToolkit(withOrgShell(context.Background(), sh), "t", nil, all, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tk.Close()
-	var bash, read *tn.Tool
+	have := map[string]bool{}
 	for _, tl := range tk.Tools() {
-		tl := tl
-		switch tl.Name {
-		case "bash":
-			bash = &tl
-		case "read":
-			read = &tl
+		have[tl.Name] = true
+	}
+	for _, n := range []string{"read", "write", "edit", "glob", "grep", "apply_patch"} {
+		if have[n] {
+			t.Errorf("an organization's agent has the server-side file tool %q", n)
+		}
+		// a call the model makes anyway is refused
+		if res, err := tk.Execute(context.Background(), n, map[string]any{"path": itSecretKey, "pattern": "*", "content": "x"}); err == nil && !res.IsError {
+			t.Errorf("a forced %s call ran: %q", n, res.Output)
+		} else if strings.Contains(res.Output, h.planted) {
+			t.Errorf("a forced %s call read the secret", n)
 		}
 	}
-	if bash == nil || read == nil {
-		t.Fatal("no bash/read tool")
+	if !have["bash"] {
+		t.Fatal("an organization's agent lost its bash tool")
 	}
-	// the helper here inherits the server's whole environment (toolnexus
-	// sets none): its /proc entry must be closed to the step too
-	res, err := bash.Execute(map[string]any{"command": probe + "; cat /proc/$PPID/environ 2>&1 | tr '\\0' '\\n'", "workdir": wd}, nil)
+	// the default tenant keeps them
+	def, err := h.eng.buildToolkit(context.Background(), "t", nil, all, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(res.Output, "10002") || strings.Contains(res.Output, h.planted) || !strings.Contains(res.Output, "FROM_STEP=yes") {
-		t.Errorf("bash tool as the step user: %q", res.Output)
+	defer def.Close()
+	if _, ok := def.Get("read"); !ok {
+		t.Error("a default-tenant agent lost the read tool")
 	}
-	// The file tools still run in the server: confined to the workspace by
-	// canonical path, so a link the step made is not a way out.
-	_, _ = bash.Execute(map[string]any{"command": "ln -s " + itSecretKey + " key", "workdir": wd}, nil)
-	res, _ = read.Execute(map[string]any{"path": filepath.Join(wd, "key")}, nil)
-	if strings.Contains(res.Output, h.planted) {
-		t.Errorf("the read tool followed a step's symlink to the secrets key")
+	// the helper here inherits the server's whole environment (toolnexus
+	// sets none): its /proc entry must be closed to the step too
+	res, err := tk.Execute(context.Background(), "bash", map[string]any{"command": probe + "; cat /proc/$PPID/environ 2>&1 | tr '\\0' '\\n'", "workdir": wd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Output, u+"\n") || strings.Contains(res.Output, h.planted) || !strings.Contains(res.Output, "FROM_STEP=yes") {
+		t.Errorf("bash tool as the run's uid: %q", res.Output)
 	}
 }
 
@@ -293,7 +346,7 @@ func TestStepUIDAgentCLIAndBashToolRunAsTheStepUser(t *testing.T) {
 func TestStepUIDAttachmentIsReadByTheStepUser(t *testing.T) {
 	h := itHarness(t)
 	wd := itRunDir(t, h)
-	org, err := h.eng.orgExec()
+	org, err := h.eng.orgExecFor(wd)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -126,7 +126,7 @@ func TestOrgExecRefusesWithoutAUsableHelper(t *testing.T) {
 // The agent adapters start the helper; the real program follows `--`, with
 // the arguments the adapter would have given it, in the same order.
 func TestAgentCommandsAreWrappedInTheHelper(t *testing.T) {
-	o := &orgExec{envDir: t.TempDir()}
+	o := &orgExec{envDir: t.TempDir(), uid: 20007}
 	wd := "/var/lib/wfx-steps/r/repo"
 	a := agentadapter.OpenCode(agentadapter.CLI{})
 	a.Env = []string{"STEP=1"}
@@ -139,7 +139,7 @@ func TestAgentCommandsAreWrappedInTheHelper(t *testing.T) {
 		t.Fatalf("bin %q", a.Bin)
 	}
 	got := strings.Join(a.Args, " ")
-	if !strings.HasPrefix(got, "--env-file ") || !strings.Contains(got, " --workdir "+wd+" -- /") || !strings.HasSuffix(got, "opencode run --standalone") {
+	if !strings.HasPrefix(got, "--uid 20007 --env-file ") || !strings.Contains(got, " --workdir "+wd+" -- /") || !strings.HasSuffix(got, "opencode run --standalone") {
 		t.Fatalf("args %q", got)
 	}
 	for _, kv := range a.Env {
@@ -147,7 +147,7 @@ func TestAgentCommandsAreWrappedInTheHelper(t *testing.T) {
 			t.Fatal("the step's env went into the helper's own environment, not its env file")
 		}
 	}
-	envFile := a.Args[1]
+	envFile := a.Args[3]
 	b, _ := os.ReadFile(envFile)
 	if env, _ := stepexec.ParseEnv(b); strings.Join(env, ",") != "STEP=1" {
 		t.Fatalf("env file %q", env)
@@ -169,7 +169,7 @@ func TestAgentCommandsAreWrappedInTheHelper(t *testing.T) {
 	}
 	defer drop()
 	got = cfg.Bin + " " + strings.Join(cfg.Argv, " ")
-	if !strings.HasPrefix(got, stepHelper+" --env-file ") || !strings.HasSuffix(got, "-- /bin/sh --model m1 acp --x") {
+	if !strings.HasPrefix(got, stepHelper+" --uid 20007 --env-file ") || !strings.HasSuffix(got, "-- /bin/sh --model m1 acp --x") {
 		t.Fatalf("acp argv %q", got)
 	}
 	if cfg.ModelFlag != "" || cfg.Model != "" || cfg.ExtraArgs != nil || cfg.Cwd != wd {
@@ -221,5 +221,54 @@ func TestOrgPathSeesThroughLinksIntoTheStepRoot(t *testing.T) {
 	}
 	if orgPath(dir) || orgPath("") || orgPath("/var/lib/wfx-stepsX/r") {
 		t.Error("a path outside the step root was taken for an organization's")
+	}
+}
+
+func TestOrgDirOfReadsThePathNotTheDisk(t *testing.T) {
+	root := stepexec.StepRoot
+	for in, want := range map[string]string{
+		root + "/r1/repo/x": root + "/r1",
+		root + "/r1":        root + "/r1",
+		root:                "",
+		root + "/../etc":    "",
+		root + "X/r1":       "",
+		"/data/runs/r1":     "",
+		"":                  "",
+	} {
+		if got := orgDirOf(in); got != want {
+			t.Errorf("orgDirOf(%q) = %q, want %q", in, got, want)
+		}
+	}
+	link := filepath.Join(t.TempDir(), "run")
+	_ = os.Symlink(root+"/r2", link)
+	if got := orgDirOf(filepath.Join(link, "repo", "calls")); got != root+"/r2" {
+		t.Errorf("through the server's link: %q", got)
+	}
+}
+
+func TestOrgToolkitWithholdsServerFileTools(t *testing.T) {
+	all := []string{"bash", "read", "write", "edit", "glob", "grep", "apply_patch", "webfetch", "todowrite", "question"}
+	c := withholdServerFileTools(skills.BuiltinAllowlist(all))
+	for _, n := range []string{"read", "write", "edit", "glob", "grep", "apply_patch"} {
+		if c.Tools[n] {
+			t.Errorf("%s kept for an organization", n)
+		}
+	}
+	for _, n := range []string{"bash", "webfetch", "todowrite", "question"} {
+		if !c.Tools[n] {
+			t.Errorf("%s withheld from an organization", n)
+		}
+	}
+	// a tool the step did not ask for stays off
+	if c := withholdServerFileTools(skills.BuiltinAllowlist([]string{"read"})); c.Tools["bash"] {
+		t.Error("bash switched on for a step that did not ask for it")
+	}
+}
+
+func TestLoopbackAddr(t *testing.T) {
+	for addr, want := range map[string]bool{"127.0.0.1:8090": true, "localhost:8090": true, "[::1]:8090": true, ":8090": false, "0.0.0.0:8090": false, "10.0.0.5:8090": false} {
+		if loopbackAddr(addr) != want {
+			t.Errorf("loopbackAddr(%q) != %v", addr, want)
+		}
 	}
 }

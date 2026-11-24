@@ -410,6 +410,10 @@ func newOrgFixture(t *testing.T, cfgFile string) *orgFixture {
 	cfg.ArtifactDir = filepath.Join(root, "data", "artifacts")
 	// The env store's key: generated on first use into the temp dir.
 	cfg.SecretKeyEnv, cfg.SecretKeyPath = "WFX_ORGTEST_NO_SUCH_KEY", filepath.Join(root, "secret.key")
+	// The handler is bound to loopback (orgAs); the engine is told the
+	// server is not, as a deployment with organizations must be: an
+	// organization's steps are refused beside a loopback-only API (hosted #42).
+	cfg.Addr = "0.0.0.0:8090"
 	eng := engine.New(cfg, st, nil, map[string]*workflow.Definition{}, skills.Load(), nil)
 	if err := eng.ReloadDefinitions(); err != nil {
 		t.Fatal(err)
