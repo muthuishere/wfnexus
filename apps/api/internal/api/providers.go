@@ -381,6 +381,9 @@ type oauthTicket struct {
 	Verifier string `json:"v"`
 	Nonce    string `json:"n"`
 	Expires  int64  `json:"e"`
+	// Return is where a successful sign-in lands, already safeReturn'd
+	// (signinreturn.go). Signed with the rest, so it cannot be changed.
+	Return string `json:"r,omitempty"`
 }
 
 func (s *Server) oauthMAC(payload string) []byte {
@@ -436,7 +439,7 @@ func (s *Server) oauthStart(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name: name, Path: path, MaxAge: oauthCookieMaxAge, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure,
 		Value: s.sealTicket(oauthTicket{Provider: p.Config.Name, State: a.State, Verifier: a.Verifier, Nonce: a.Nonce,
-			Expires: time.Now().Add(oauthCookieMaxAge * time.Second).Unix()}),
+			Expires: time.Now().Add(oauthCookieMaxAge * time.Second).Unix(), Return: safeReturn(r.URL.Query().Get("return"))}),
 	})
 	http.Redirect(w, r, u, http.StatusFound)
 }
@@ -494,5 +497,7 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	// Back to the page the sign-in started from: checked again here, so only
+	// a same-origin path is ever a Location.
+	http.Redirect(w, r, safeReturn(t.Return), http.StatusSeeOther)
 }

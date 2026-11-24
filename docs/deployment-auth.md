@@ -134,3 +134,45 @@ After using it: fix what was broken, sign out (`wfx logout`), and rotate the
 password (`wfx user passwd`, then store the new value under the same sec name)
 if it was used anywhere but an operator's own machine. Each sign-in is in the
 request log.
+
+## Sign-in returns to the page it started from
+
+`GET /api/auth/oauth/{provider}/start?return=<path>` brings a successful
+sign-in back to that path (`internal/api/signinreturn.go`). Only a same-origin
+path is accepted: it must start with a single `/`, and no decoding of it may
+contain `//`, `/\`, a backslash, a scheme or a control character (`%2F%2F`,
+`%5C`, `%0d%0a`, double-encoded forms); it is normalised (`/a/../b` is `/b`)
+and capped at 2048 bytes. Anything else becomes `/`, never an error. The value
+travels inside the signed sign-in ticket, so nothing between start and
+callback can change it; a failed callback answers as before. The device grant,
+the CLI and the password break-glass are unchanged.
+
+The UI (`apps/ui/src/lib/signin.ts`): signed out with exactly one identity
+provider and no password form (SaaS-only), the page goes straight through that
+provider with `return=` set to the current path, query and hash route; with
+several providers, or the password form, each button carries the return. A 401
+from any call does the same, once: the redirect is remembered in
+sessionStorage for 60 seconds, and a second 401 inside that window shows the
+sign-in card instead of looping (no storage: the card, never a redirect).
+`/login?breakglass=1` never redirects.
+
+### What `task e2e` should cover once wfnexus is registered with SaaS
+
+Against the real SaaS provider (staging tenant, a test member and a test
+org-admin; credentials through `sec`, never in the repo):
+
+1. Signed out, open `https://<host>/#/projects/<p>/workflows/<w>?tab=runs`:
+   the browser lands on SaaS sign-in, and after it on exactly that URL,
+   signed in, with whoami showing the org tenant and role from `roleMap`.
+2. Expire the session (revoke the token server side): the next API call's
+   401 goes through SaaS once and returns to the same page; with SaaS sign-in
+   made to fail, the second 401 shows the card, no redirect loop.
+3. `start?return=//evil.example` and `start?return=%2F%2Fevil.example`
+   complete sign-in and land on `/`.
+4. `/login?breakglass=1` shows the password form and does not redirect; the
+   break-glass `admin` signs in there and with `wfx login --user admin`.
+5. `wfx login` (device grant) approved from the SaaS-signed-in browser.
+
+A scripted HTTP client must send its own `User-Agent`: Cloudflare in front of
+SaaS blocks Python urllib's default one (`Python-urllib/3.x`), which shows up
+as a 403 that looks like an auth failure.

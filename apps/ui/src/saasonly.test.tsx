@@ -17,6 +17,9 @@ afterEach(() => {
 })
 
 const sso = { name: 'sso', type: 'oidc', kind: 'redirect' }
+// Two identity providers: the card shows buttons. (With exactly one it goes
+// straight through it instead, signinreturn.test.tsx.)
+const corp = { name: 'corp', type: 'oidc', kind: 'redirect' }
 const password = { name: 'password', type: 'password', kind: 'password' }
 
 function fake(providers: unknown[]): Call[] {
@@ -36,14 +39,14 @@ function fake(providers: unknown[]): Call[] {
 }
 
 describe('SaaS-only sign-in', () => {
-  test('breakglass: only the identity provider button, no password form, no terminal sign-in', async () => {
-    const calls = fake([sso])
+  test('breakglass: only the identity provider buttons, no password form, no terminal sign-in', async () => {
+    const calls = fake([corp, sso])
     render(<Identity />)
     await screen.findByRole('button', { name: 'Sign in with sso' })
     expect(screen.queryByRole('form', { name: 'Sign in with a password' })).toBeNull()
     expect(document.querySelector('input[type=password]')).toBeNull()
     expect(document.body.textContent).not.toContain('wfx login --approve')
-    expect(screen.getAllByRole('button').map(b => b.textContent)).toEqual(['Sign in with sso'])
+    expect(screen.getAllByRole('button').map(b => b.textContent)).toEqual(['Sign in with corp', 'Sign in with sso'])
     expect(calls.some(c => c.url === '/api/device/code')).toBe(false)
   })
 
@@ -75,7 +78,7 @@ describe('SaaS-only sign-in', () => {
     await waitFor(() => expect(answer).not.toBe(noAnswer))
     expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.queryByRole('form', { name: 'Sign in with a password' })).toBeNull()
-    answer(new Response(JSON.stringify([sso]), { status: 200 }))
+    answer(new Response(JSON.stringify([corp, sso]), { status: 200 }))
     await screen.findByRole('button', { name: 'Sign in with sso' })
     expect(screen.queryByRole('form', { name: 'Sign in with a password' })).toBeNull()
   })

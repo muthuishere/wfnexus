@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { api, onUnauthenticated, type LoginProvider, type SignInStart, type WhoAmI } from '../api'
+import { autoProvider, breakglassRequested, nav, oauthStartURL, redirectToSignIn } from '../lib/signin'
 
 // WHO the browser is talking to the server as — and, when it is nobody, how to
 // fix that. Off loopback the card offers a username and password (ADR 0025);
@@ -82,24 +83,25 @@ function Command({ text }: { text: string }) {
   )
 }
 
-/** Where a provider's button sends the browser; the server takes it from there. */
-const oauthStart = (name: string) => `/api/auth/oauth/${encodeURIComponent(name)}/start`
-
-/** The unlinked break-glass address: ?breakglass=1 on any page. */
-function breakglassRequested(): boolean {
-  return new URLSearchParams(location.search).get('breakglass') === '1'
-}
 
 function SignInCard({ locked }: { locked: string }) {
   // undefined until the server answers, so a SaaS-only page never flashes the
   // form. A server that cannot list them is treated as offering the password
   // form, as before providers existed: the server decides who may use it.
-  const [providers, setProviders] = useState<LoginProvider[] | undefined>(undefined)
+  const [view, setView] = useState<{ providers: LoginProvider[]; redirecting: boolean } | undefined>(undefined)
   useEffect(() => {
     const asBefore: LoginProvider[] = [{ name: 'password', type: 'password', kind: 'password' }]
-    api.loginProviders().then(ps => setProviders(Array.isArray(ps) ? ps : asBefore), () => setProviders(asBefore))
+    // One identity provider and no password form: go through it and come
+    // back here, once (lib/signin.ts). A deep link opened signed out and a
+    // session that expired under the page (a 401) both arrive here.
+    const show = (ps: LoginProvider[]) => {
+      const auto = autoProvider(ps)
+      setView({ providers: ps, redirecting: !!auto && redirectToSignIn(auto) })
+    }
+    api.loginProviders().then(ps => show(Array.isArray(ps) ? ps : asBefore), () => show(asBefore))
   }, [])
-  if (!providers) return null
+  if (!view || view.redirecting) return null
+  const providers = view.providers
   const redirects = providers.filter(p => p.kind === 'redirect')
   const saasOnly = !providers.some(p => p.name === 'password')
   const full = !saasOnly || breakglassRequested()
@@ -109,7 +111,7 @@ function SignInCard({ locked }: { locked: string }) {
       {redirects.length ? (
         <div style={{ display: 'grid', gap: 8, margin: '8px 0 4px' }}>
           {redirects.map(p => (
-            <button key={p.name} type="button" onClick={() => location.assign(oauthStart(p.name))}>
+            <button key={p.name} type="button" onClick={() => nav.assign(oauthStartURL(p.name))}>
               Sign in with {p.name}
             </button>
           ))}
