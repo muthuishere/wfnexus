@@ -66,6 +66,13 @@ func TestSignInReturnsToTheDeepLink(t *testing.T) {
 		}
 	})
 	t.Run("normalised", func(t *testing.T) {
+		// safeReturn itself, since its value is what the ticket stores
+		// (http.Redirect would clean a Location again on the way out).
+		for in, want := range map[string]string{"/a/./b/../c?q=1": "/a/c?q=1", "/a/../../x": "/x", "/p//q#/r": "/p/q#/r"} {
+			if got := safeReturn(in); got != want {
+				t.Errorf("safeReturn(%q) = %q, want %q", in, got, want)
+			}
+		}
 		h := oidcServer(t, newMockOP(t, "s3cret-value"))
 		if w := oauthFlowReturn(t, h, "/a/./b/../c?q=1", "", nil); w.Header().Get("Location") != "/a/c?q=1" {
 			t.Fatalf("Location %q", w.Header().Get("Location"))
