@@ -56,6 +56,18 @@ func Check(helper string) error {
 	if err != nil || !hi.exists {
 		return fmt.Errorf("%w: the helper is missing", ErrUnavailable)
 	}
+	if err := checkHelperInfo(hi); err != nil {
+		return err
+	}
+	if fi, err := os.Stat(StepRoot); err != nil || !fi.IsDir() {
+		return fmt.Errorf("%w: %s is missing", ErrUnavailable, StepRoot)
+	}
+	return nil
+}
+
+// checkHelperInfo is the installed-helper rule: a regular file, root:wfx,
+// setuid, 0750 — exactly what infra/Dockerfile installs, and nothing looser.
+func checkHelperInfo(hi helperInfo) error {
 	switch {
 	case !hi.regular:
 		return fmt.Errorf("%w: the helper is not a regular file", ErrUnavailable)
@@ -67,9 +79,6 @@ func Check(helper string) error {
 		return fmt.Errorf("%w: the helper is not setuid", ErrUnavailable)
 	case hi.mode.Perm() != 0o750:
 		return fmt.Errorf("%w: the helper's mode is not 4750", ErrUnavailable)
-	}
-	if fi, err := os.Stat(StepRoot); err != nil || !fi.IsDir() {
-		return fmt.Errorf("%w: %s is missing", ErrUnavailable, StepRoot)
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package stepexec
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -376,5 +377,28 @@ func TestCheckRefusesOffLinuxOrMisinstalled(t *testing.T) {
 	}
 	if err := Check(p); err == nil {
 		t.Fatal("a non-setuid helper was accepted")
+	}
+}
+
+func TestCheckHelperInfo(t *testing.T) {
+	good := helperInfo{exists: true, regular: true, uid: 0, gid: CallerGID, mode: fs.ModeSetuid | 0o750}
+	if err := checkHelperInfo(good); err != nil {
+		t.Fatalf("the installed helper is refused: %v", err)
+	}
+	bad := map[string]func(*helperInfo){
+		"not setuid":          func(h *helperInfo) { h.mode = 0o750 },
+		"world-executable":    func(h *helperInfo) { h.mode = fs.ModeSetuid | 0o755 },
+		"group-writable":      func(h *helperInfo) { h.mode = fs.ModeSetuid | 0o770 },
+		"owned by the server": func(h *helperInfo) { h.uid = CallerUID },
+		"group root":          func(h *helperInfo) { h.gid = 0 },
+		"group step user":     func(h *helperInfo) { h.gid = StepGID },
+		"not a file":          func(h *helperInfo) { h.regular = false },
+	}
+	for name, mut := range bad {
+		hi := good
+		mut(&hi)
+		if err := checkHelperInfo(hi); err == nil || !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s: accepted (%v)", name, err)
+		}
 	}
 }
