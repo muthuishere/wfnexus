@@ -1,0 +1,380 @@
+package stepexec
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func code(t *testing.T, err error) int {
+	t.Helper()
+	if err == nil {
+		return 0
+	}
+	var r *Refusal
+	if !errors.As(err, &r) {
+		t.Fatalf("not a refusal: %v", err)
+	}
+	return r.Code
+}
+
+func TestParse(t *testing.T) {
+	ok := []string{"--env-file", "/x/e", "--workdir", "/w", "--", "/bin/bash", "-c", "id"}
+	r, err := Parse(ok)
+	if err != nil || r.EnvFile != "/x/e" || r.Workdir != "/w" || strings.Join(r.Argv, " ") != "/bin/bash -c id" {
+		t.Fatalf("parse: %+v %v", r, err)
+	}
+	// Everything after -- is the program's, flags included.
+	r, err = Parse([]string{"--workdir", "/w", "--", "/bin/sh", "--workdir", "--uid", "0"})
+	if err != nil || len(r.Argv) != 4 {
+		t.Fatalf("after --: %+v %v", r, err)
+	}
+	if r, err := Parse([]string{"--init", "run-1"}); err != nil || r.Init != "run-1" {
+		t.Fatalf("init: %+v %v", r, err)
+	}
+	cases := []struct {
+		args []string
+		want int
+	}{
+		// There is no flag that names a user: each spelling is just unknown.
+		{[]string{"--uid", "0", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--user", "root", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--gid=0", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"-u", "10001", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"/bin/sh"}, ExitUsage},               // no --
+		{[]string{"--workdir", "/w"}, ExitUsage},       // no program
+		{[]string{"--workdir", "/w", "--"}, ExitUsage}, // no program
+		{[]string{"--", "/bin/sh"}, ExitUsage},         // no workdir
+		{[]string{"--workdir"}, ExitUsage},             // no value
+		{[]string{"--workdir", "/a", "--workdir", "/b", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--env-file", "/a", "--env-file", "/b", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--init", "r", "--workdir", "/w"}, ExitUsage},
+		{[]string{"--init", "../etc"}, ExitInit},
+		{[]string{"--init", "a/b"}, ExitInit},
+		{[]string{"--init", ".hidden"}, ExitInit},
+		{[]string{"--init", "-rf"}, ExitInit},
+	}
+	for _, c := range cases {
+		if _, err := Parse(c.args); code(t, err) != c.want {
+			t.Errorf("Parse(%q) = %v, want exit %d", c.args, err, c.want)
+		}
+	}
+}
+
+func TestParseEnv(t *testing.T) {
+	env, err := ParseEnv([]byte("A=1\x00B=two=2\x00A=3\x00EMPTY=\x00"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(env, ",") != "A=3,B=two=2,EMPTY=" {
+		t.Fatalf("env = %q", env)
+	}
+	for _, bad := range []string{"NOEQUALS", "=x", "1A=x", "A-B=x", "A B=x", "LD PRELOAD=/x"} {
+		_, err := ParseEnv([]byte(bad + "\x00"))
+		if code(t, err) != ExitEnvEntry {
+			t.Errorf("ParseEnv(%q) = %v, want exit %d", bad, err, ExitEnvEntry)
+		}
+		// A refusal never repeats the entry: it may be a secret.
+		if err != nil && strings.Contains(err.Error(), bad) {
+			t.Errorf("refusal echoes the entry: %v", err)
+		}
+	}
+	if _, err := ParseEnv(make([]byte, MaxEnvBytes+1)); code(t, err) != ExitEnvEntry {
+		t.Errorf("oversized env file: %v", err)
+	}
+	var many []byte
+	for i := 0; i <= MaxEnvEntries; i++ {
+		many = append(many, []byte("V"+strings.Repeat("x", 1)+itoa(i)+"=1\x00")...)
+	}
+	if _, err := ParseEnv(many); code(t, err) != ExitEnvEntry {
+		t.Errorf("too many entries: %v", err)
+	}
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b []byte
+	for ; i > 0; i /= 10 {
+		b = append([]byte{byte('0' + i%10)}, b...)
+	}
+	return string(b)
+}
+
+func TestEncodeEnvRoundTrip(t *testing.T) {
+	in := []string{"PATH=/bin", "SECRET=a=b c", "EMPTY="}
+	b, err := EncodeEnv(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := ParseEnv(b)
+	if err != nil || strings.Join(out, "|") != strings.Join(in, "|") {
+		t.Fatalf("round trip: %q %v", out, err)
+	}
+	if _, err := EncodeEnv([]string{"A=x\x00B=y"}); err == nil {
+		t.Fatal("a NUL inside a value must be refused, not split")
+	}
+}
+
+func TestCheckEnvFile(t *testing.T) {
+	good := FileInfo{UID: CallerUID, Mode: 0o600, Regular: true, Nlink: 1}
+	if err := CheckEnvFile(good, CallerUID); err != nil {
+		t.Fatal(err)
+	}
+	bad := map[string]FileInfo{
+		"symlink":        {UID: CallerUID, Mode: 0o600, Symlink: true, Nlink: 1},
+		"fifo/device":    {UID: CallerUID, Mode: 0o600, Nlink: 1},
+		"root's file":    {UID: 0, Mode: 0o600, Regular: true, Nlink: 1},
+		"step's file":    {UID: StepUID, Mode: 0o600, Regular: true, Nlink: 1},
+		"group-read":     {UID: CallerUID, Mode: 0o640, Regular: true, Nlink: 1},
+		"world-read":     {UID: CallerUID, Mode: 0o604, Regular: true, Nlink: 1},
+		"hard-linked":    {UID: CallerUID, Mode: 0o600, Regular: true, Nlink: 2},
+		"world-writable": {UID: CallerUID, Mode: 0o602, Regular: true, Nlink: 1},
+	}
+	for name, fi := range bad {
+		if code(t, CheckEnvFile(fi, CallerUID)) != ExitEnvFile {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// fakeFS resolves and lstats over a table, so the rules are tested without
+// root or a real /var/lib/wfx-steps.
+type fakeFS struct {
+	links map[string]string // resolved form of a path
+	infos map[string]FileInfo
+}
+
+func (f fakeFS) resolve(p string) (string, error) {
+	if r, ok := f.links[p]; ok {
+		return r, nil
+	}
+	if _, ok := f.infos[p]; ok {
+		return p, nil
+	}
+	return "", os.ErrNotExist
+}
+
+func (f fakeFS) lstat(p string) (FileInfo, error) {
+	if fi, ok := f.infos[p]; ok {
+		return fi, nil
+	}
+	return FileInfo{}, os.ErrNotExist
+}
+
+func TestCheckTarget(t *testing.T) {
+	fs := fakeFS{
+		links: map[string]string{
+			"/bin/sh":                     "/bin/busybox",
+			"/usr/local/bin/opencode":     "/usr/local/lib/node_modules/opencode-ai/bin/opencode.exe",
+			"/home/wfx/.local/bin/claude": "/home/wfx/.local/share/claude/versions/2.1.331",
+			// a symlink planted to reach the server binary
+			"/var/lib/wfx-steps/r/bash": "/usr/local/bin/wfx-server",
+			"/tmp/sh":                   "/bin/busybox",
+		},
+		infos: map[string]FileInfo{
+			"/bin/bash": {}, "/bin/busybox": {}, "/usr/bin/git": {},
+			"/usr/local/bin/wfx-server": {}, "/usr/local/libexec/wfx-stepexec": {},
+			"/usr/bin/python3": {},
+		},
+	}
+	for _, ok := range []struct{ in, want string }{
+		{"/bin/bash", "/bin/bash"},
+		{"/bin/sh", "/bin/busybox"},
+		{"/usr/bin/git", "/usr/bin/git"},
+		{"/usr/local/bin/opencode", "/usr/local/lib/node_modules/opencode-ai/bin/opencode.exe"},
+		{"/home/wfx/.local/bin/claude", "/home/wfx/.local/share/claude/versions/2.1.331"},
+		// a symlink to an allowed program is that program
+		{"/tmp/sh", "/bin/busybox"},
+	} {
+		got, err := CheckTarget(ok.in, fs.resolve)
+		if err != nil || got != ok.want {
+			t.Errorf("CheckTarget(%q) = %q, %v; want %q", ok.in, got, err, ok.want)
+		}
+	}
+	for _, bad := range []struct {
+		in   string
+		want int
+	}{
+		{"bash", ExitTargetRelative},
+		{"./bash", ExitTargetRelative},
+		{"bin/sh", ExitTargetRelative},
+		{"/bin/../bin/bash", ExitTargetRelative}, // not clean
+		{"", ExitTargetRelative},
+		{"/usr/local/bin/wfx-server", ExitTargetNotAllowed},
+		{"/usr/local/libexec/wfx-stepexec", ExitTargetNotAllowed},
+		{"/usr/bin/python3", ExitTargetNotAllowed},
+		{"/nonexistent", ExitTargetNotAllowed},
+		{"/var/lib/wfx-steps/r/bash", ExitTargetSymlink},
+	} {
+		if _, err := CheckTarget(bad.in, fs.resolve); code(t, err) != bad.want {
+			t.Errorf("CheckTarget(%q) = %v, want exit %d", bad.in, err, bad.want)
+		}
+	}
+}
+
+func TestAllowedProgramPatternsStayInTheirDirectory(t *testing.T) {
+	for _, p := range []string{
+		"/home/wfx/.local/share/claude/versions/2.1.331",
+		"/home/wfx/.local/share/devin/cli/_versions/3000.14.30821/bin/devin",
+	} {
+		if !AllowedProgram(p) {
+			t.Errorf("%s should be allowed", p)
+		}
+	}
+	for _, p := range []string{
+		"/home/wfx/.local/share/claude/versions/x/../../../../../usr/local/bin/wfx-server",
+		"/home/wfx/.local/share/claude/versions/a/b",
+		"/home/wfx/.local/share/claude/versions",
+		"/home/wfx/.local/share/devin/cli/_versions/x/bin/devin/../../../../../../../../bin/x",
+		"/bin/bash/",
+		"bin/bash",
+	} {
+		if AllowedProgram(p) {
+			t.Errorf("%s must not be allowed", p)
+		}
+	}
+}
+
+func TestCheckWorkdir(t *testing.T) {
+	root := "/var/lib/wfx-steps"
+	fs := fakeFS{
+		links: map[string]string{
+			"/data/runs/r1/repo": root + "/r1/repo", // the server's symlinked path
+			root + "/r1/escape":  "/data",           // a symlink a step planted
+			root + "/r1/up":      root,
+		},
+		infos: map[string]FileInfo{
+			root:              {Dir: true, UID: 0},
+			root + "/r1":      {Dir: true, UID: StepUID, Mode: 0o2770},
+			root + "/r1/repo": {Dir: true, UID: StepUID},
+			root + "/r1/file": {Regular: true, UID: StepUID},
+			root + "/r2":      {Dir: true, UID: CallerUID, Mode: 0o2770}, // made by the server
+			root + "/r2/repo": {Dir: true, UID: StepUID},
+			root + "/r3":      {Dir: true, UID: StepUID, Mode: 0o2777}, // world-writable
+			root + "/r4":      {Dir: true, UID: 0},
+			"/data":           {Dir: true, UID: CallerUID},
+			"/tmp":            {Dir: true, UID: 0},
+		},
+	}
+	for _, ok := range []struct{ in, want string }{
+		{root + "/r1", root + "/r1"},
+		{root + "/r1/repo", root + "/r1/repo"},
+		{"/data/runs/r1/repo", root + "/r1/repo"},
+	} {
+		got, err := CheckWorkdir(ok.in, root, fs.resolve, fs.lstat)
+		if err != nil || got != ok.want {
+			t.Errorf("CheckWorkdir(%q) = %q, %v", ok.in, got, err)
+		}
+	}
+	for _, bad := range []struct {
+		in   string
+		want int
+	}{
+		{"r1/repo", ExitWorkdir},
+		{root, ExitWorkdir},
+		{"/tmp", ExitWorkdir},
+		{"/data", ExitWorkdir},
+		{root + "/r1/escape", ExitWorkdir},
+		{root + "/r1/up", ExitWorkdir},
+		{root + "/r1/file", ExitWorkdir},
+		{root + "/nope", ExitWorkdir},
+		{root + "/r2/repo", ExitWorkdirOwner},
+		{root + "/r3", ExitWorkdirOwner},
+		{root + "/r4", ExitWorkdirOwner},
+	} {
+		if _, err := CheckWorkdir(bad.in, root, fs.resolve, fs.lstat); code(t, err) != bad.want {
+			t.Errorf("CheckWorkdir(%q) = %v, want exit %d", bad.in, err, bad.want)
+		}
+	}
+}
+
+func TestCheckWorkdirOnARealSymlinkedTree(t *testing.T) {
+	// The real resolver: a symlink inside the run dir that leaves the root
+	// is refused even though the path given starts under the root.
+	base := t.TempDir()
+	root := filepath.Join(base, "steps")
+	if err := os.MkdirAll(filepath.Join(root, "r"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, filepath.Join(root, "r", "out")); err != nil {
+		t.Fatal(err)
+	}
+	root, _ = filepath.EvalSymlinks(root)
+	_, err := CheckWorkdir(filepath.Join(root, "r", "out"), root, filepath.EvalSymlinks,
+		func(string) (FileInfo, error) { return FileInfo{Dir: true, UID: StepUID}, nil })
+	if code(t, err) != ExitWorkdir {
+		t.Fatalf("symlink out of the root: %v", err)
+	}
+}
+
+func TestExitCodesAreDistinct(t *testing.T) {
+	codes := []int{ExitUsage, ExitNotSetuid, ExitCaller, ExitEnvFile, ExitEnvEntry, ExitWorkdir,
+		ExitWorkdirOwner, ExitTargetRelative, ExitTargetNotAllowed, ExitTargetSymlink, ExitDropGroups,
+		ExitDropGID, ExitDropUID, ExitVerify, ExitNoNewPrivs, ExitCloseFDs, ExitChdir, ExitExec,
+		ExitSpawn, ExitInit, ExitParentGone}
+	seen := map[int]bool{}
+	for _, c := range codes {
+		if seen[c] {
+			t.Errorf("exit code %d used twice", c)
+		}
+		seen[c] = true
+		if c < 200 || c > 254 {
+			t.Errorf("exit code %d is in the range ordinary programs use", c)
+		}
+		if !IsRefusal(c) || Reason(c) == "" {
+			t.Errorf("exit code %d has no reason", c)
+		}
+	}
+	for _, c := range []int{0, 1, 2, 126, 127, 130, 137, 143} {
+		if IsRefusal(c) {
+			t.Errorf("an ordinary exit %d reads as a refusal", c)
+		}
+	}
+}
+
+func TestWrapAndEnvFile(t *testing.T) {
+	got := Wrap(HelperPath, "/data/x.env", "/var/lib/wfx-steps/r", []string{"/bin/bash", "-c", "id"})
+	want := HelperPath + " --env-file /data/x.env --workdir /var/lib/wfx-steps/r -- /bin/bash -c id"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("Wrap = %q", got)
+	}
+	dir := filepath.Join(t.TempDir(), "envs")
+	p, drop, err := WriteEnvFile(dir, []string{"A=1", "TOKEN=s3cret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("env file mode: %v %v", fi.Mode(), err)
+	}
+	if di, _ := os.Stat(dir); di.Mode().Perm() != 0o700 {
+		t.Fatalf("env dir mode %v", di.Mode())
+	}
+	b, _ := os.ReadFile(p)
+	if env, err := ParseEnv(b); err != nil || strings.Join(env, ",") != "A=1,TOKEN=s3cret" {
+		t.Fatalf("env file: %q %v", env, err)
+	}
+	drop()
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatal("drop left the env file")
+	}
+}
+
+func TestCheckRefusesOffLinuxOrMisinstalled(t *testing.T) {
+	err := Check(filepath.Join(t.TempDir(), "missing"))
+	if err == nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a missing helper must be unavailable: %v", err)
+	}
+	// A plain executable (not setuid root) is never accepted.
+	p := filepath.Join(t.TempDir(), "wfx-stepexec")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(p); err == nil {
+		t.Fatal("a non-setuid helper was accepted")
+	}
+}
