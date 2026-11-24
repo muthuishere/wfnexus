@@ -53,7 +53,7 @@ func TestAStepsClassifierIsTheOneThatRuns(t *testing.T) {
 
 	q := map[string]tn.Question{"x": tn.NoulQuestion{Instructions: "is it?"}}
 	for _, step := range []*workflow.Step{{ID: "named", Classifier: "jev-next"}, {ID: "unnamed"}} {
-		c, err := eng.classifierFor(step)
+		c, err := eng.classifierFor(context.Background(), step, "")
 		if err != nil {
 			t.Fatalf("%s: %v", step.ID, err)
 		}
@@ -69,7 +69,7 @@ func TestAStepsClassifierIsTheOneThatRuns(t *testing.T) {
 	}
 
 	// A backend that cannot be called here is refused by name, not swapped for the default.
-	if _, err := eng.classifierFor(&workflow.Step{ID: "x", Classifier: "nope"}); err == nil {
+	if _, err := eng.classifierFor(context.Background(), &workflow.Step{ID: "x", Classifier: "nope"}, ""); err == nil {
 		t.Fatal("an unknown classifier was accepted")
 	}
 }

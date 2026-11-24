@@ -20,7 +20,7 @@ func reviewEngine(t *testing.T) *Engine {
 }
 
 func TestAProposalWithNoClassifierIsUnreviewedAndNeverFails(t *testing.T) {
-	r := reviewEngine(t).ReviewProposal(context.Background(), "diff", "ok")
+	r := reviewEngine(t).ReviewProposal(context.Background(), "", "diff", "ok")
 	if r.Verdict != "unreviewed" || r.Score != nil {
 		t.Fatalf("review = %+v", r)
 	}
@@ -36,7 +36,7 @@ func TestTheClassifierVerdictAndScoreAreStoredOnReview(t *testing.T) {
 			"answers": map[string]any{proposalQuestion: map[string]any{"type": "noul", "noul": c.p}}})
 		e.UseClassifier(tn.ClassifierOptions{Style: tn.StyleStatic, Model: "jev",
 			Decisions: []tn.RecordedDecision{{State: proposalState("d", "ok"), Questions: proposalQuestions(), Response: raw}}})
-		r := e.ReviewProposal(context.Background(), "d", "ok")
+		r := e.ReviewProposal(context.Background(), "", "d", "ok")
 		if r.Verdict != c.want || r.Score == nil || *r.Score != c.p {
 			t.Fatalf("p=%v: review = %+v", c.p, r)
 		}

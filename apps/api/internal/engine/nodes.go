@@ -149,6 +149,13 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 		stepEnv = append(stepEnv, k+"="+v)
 	}
 	c.Env = append(append(os.Environ(), stepEnv...), dataEnv...)
+	// An organization's step never inherits this process's provider keys
+	// (byok.go): each is set to the project's own value or to nothing.
+	if keys, err := e.keysFor(ctx, e.projectOfRun(ctx, runID)); err != nil {
+		return nil, fmt.Errorf("step %s: %w", step.ID, err)
+	} else {
+		c.Env = append(c.Env, e.isolationEnv(keys)...)
+	}
 	var stdout, stderr strings.Builder
 	c.Stdout, c.Stderr = &stdout, &stderr
 	runErr := c.Run()

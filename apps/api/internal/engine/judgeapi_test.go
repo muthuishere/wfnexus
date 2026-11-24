@@ -62,7 +62,7 @@ func TestJudgeAnswersOnTheServersClassifier(t *testing.T) {
 	}}
 	e := &Engine{}
 	e.UseClassifier(recordDecision(t, step, 0, 0.9))
-	res, _, err := e.Judge(t.Context(), "", step.Decide.Questions,
+	res, _, err := e.Judge(t.Context(), "", "", step.Decide.Questions,
 		[]JudgeItem{{ID: "a", State: step.Decide.State}}, judge.DefaultBands, 2)
 	if err != nil {
 		t.Fatal(err)

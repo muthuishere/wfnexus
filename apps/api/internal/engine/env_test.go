@@ -3,11 +3,15 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+
+	tn "github.com/muthuishere/toolnexus/golang"
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/store"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
@@ -126,28 +130,50 @@ func envHarness(t *testing.T) *harness {
 }
 
 // Under launchd the server has none of the operator's shell variables; a
-// classifier key held in `wfx env` must still reach the judge, which reads its
-// key only from the process environment by name. It ran keyless and TypeSafe
-// answered 403 while the key sat in the store (2026-09-27).
+// classifier key held in `wfx env` must still reach the judge (it ran keyless
+// and TypeSafe answered 403 while the key sat in the store, 2026-09-27). It
+// reaches it per call, on the client's transport — never through the process
+// environment, which is process-wide (byok.go). A key in the process is still
+// used when the store holds none (the default tenant's fallback).
 func TestAClassifierKeyInTheStoreReachesTheJudge(t *testing.T) {
 	h := envHarness(t)
 	ctx := context.Background()
 	const name = "WFX_TEST_JUDGE_KEY_FROM_STORE"
 	t.Setenv(name, "") // unset in the process, as under launchd
 	os.Unsetenv(name)
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Authorization"))
+		w.WriteHeader(400)
+	}))
+	t.Cleanup(srv.Close)
+	h.eng.cfg.ClassifierBaseURL, h.eng.cfg.ClassifierModel, h.eng.cfg.ClassifierAPIKeyEnv = srv.URL, "m", name
+	ask := func() string {
+		t.Helper()
+		got = nil
+		c, err := h.eng.classifierFor(ctx, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.Evaluate(ctx, "s", map[string]tn.Question{"q": tn.NoulQuestion{Instructions: "?"}})
+		if len(got) == 0 {
+			t.Fatal("the classifier made no request")
+		}
+		return got[0]
+	}
 	if err := h.eng.SetEnvVar(ctx, store.ScopeSystem, "", name, "held-in-the-store", true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = h.eng.DeleteEnvVar(ctx, store.ScopeSystem, "", name) })
-
-	h.eng.keyFromStore(name)
-	if got := os.Getenv(name); got != "held-in-the-store" {
-		t.Fatalf("the judge would run keyless: env %s = %q", name, got)
+	if a := ask(); a != "Bearer held-in-the-store" {
+		t.Fatalf("the judge ran without the stored key: %q", a)
 	}
-	// A key already in the process wins over the store.
+	if v := os.Getenv(name); v != "" {
+		t.Fatalf("the key was put in the process environment: %q", v)
+	}
+	// With the store empty, the process's key (the default tenant's fallback).
+	_ = h.eng.DeleteEnvVar(ctx, store.ScopeSystem, "", name)
 	t.Setenv(name, "from-the-process")
-	h.eng.keyFromStore(name)
-	if got := os.Getenv(name); got != "from-the-process" {
-		t.Fatalf("the store overrode the process: %q", got)
+	if a := ask(); a != "Bearer from-the-process" {
+		t.Fatalf("the process key was not used: %q", a)
 	}
 }

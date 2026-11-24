@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -51,7 +52,11 @@ func noClose() {}
 // resolveLLM uses the step's own env block. Callers that have the whole
 // cascade — the engine, about to run a step — use resolveLLMWithEnv instead.
 func (e *Engine) resolveLLM(step *workflow.Step, workdir string) (resolved, error) {
-	return e.resolveLLMWithEnv(step, workdir, step.Env, nil)
+	keys, err := e.keysFor(context.Background(), "")
+	if err != nil {
+		return resolved{}, err
+	}
+	return e.resolveLLMWithEnv(step, workdir, step.Env, keys, nil)
 }
 
 // UseProvider runs every agent step of every run on this engine on the named
@@ -73,7 +78,11 @@ func (e *Engine) UseProvider(name string) { e.providerOverride = name }
 // scrub, when not nil, removes the run's sensitive values from a local
 // agent's rejected reply before the adapter shortens it for the turn's error
 // (agentadapter Options.Scrub); nil outside a run.
-func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv map[string]string, scrub func(string) string) (resolved, error) {
+//
+// keys is where the provider key comes from (byok.go): the platform's stored
+// env, then — for a default-tenant project only — this process's. Never
+// stepEnv, which carries the workflow's and the step's own `env:`.
+func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv map[string]string, keys providerKeys, scrub func(string) string) (resolved, error) {
 	if e.providerOverride != "" {
 		s := *step
 		s.Provider, s.Model = e.providerOverride, ""
@@ -99,13 +108,21 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 		if model == "" {
 			model = e.cfg.Model
 		}
+		base := e.cfg.LLMBaseURL
+		if v := keys.platform["WFX_LLM_BASE_URL"]; v != "" {
+			base = v // the project's own endpoint (byok.go)
+		}
+		key := keys.lookup(e.cfg.LLMAPIKeyEnv)
+		if keys.isolated && key == "" {
+			return resolved{}, keys.missingKey("the default model", e.cfg.LLMAPIKeyEnv)
+		}
 		return resolved{LLM: &agents.LLMOptions{
-			BaseURL: e.cfg.LLMBaseURL,
+			BaseURL: base,
 			Style:   tn.ClientStyle(e.cfg.LLMStyle),
 			Model:   model,
-			APIKey:  os.Getenv(e.cfg.LLMAPIKeyEnv),
+			APIKey:  key,
 		}, Label: model, Close: noClose,
-			Price: priceOf(catalog.Provider{Kind: catalog.KindHTTP, BaseURL: e.cfg.LLMBaseURL}, model, e.prices())}, nil
+			Price: priceOf(catalog.Provider{Kind: catalog.KindHTTP, BaseURL: base}, model, e.prices())}, nil
 	}
 
 	p, err := e.Catalog().Providers.Require(step.Provider)
@@ -149,20 +166,18 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 		// enterprise argument: the model is theirs and the data never leaves.
 		var key string
 		if p.APIKeyEnv != "" {
-			// The key may come from the platform's env store as well as this
-			// process's environment: a system-scope entry is exactly how an
-			// operator supplies one without putting it in the unit file.
-			key = stepEnv[p.APIKeyEnv]
-			if key == "" {
-				key = os.Getenv(p.APIKeyEnv)
-			}
+			// The key comes from the platform's env store (a system-scope
+			// entry is how an operator supplies one without putting it in
+			// the unit file), then — for a default-tenant project only — this
+			// process's environment. Never the workflow's or the step's own
+			// `env:`: a workflow does not choose whose key it spends (byok.go).
+			key = keys.lookup(p.APIKeyEnv)
 		}
 		if p.APIKeyEnv != "" && key == "" {
 			// Named, not held. Said plainly here rather than discovered as a
 			// 401 twenty turns in. The variable's NAME is safe to print; its
 			// value never appears anywhere.
-			return resolved{}, fmt.Errorf("provider %q needs %s and it is not set in this process's environment",
-				p.Name, p.APIKeyEnv)
+			return resolved{}, keys.missingKey(fmt.Sprintf("provider %q", p.Name), p.APIKeyEnv)
 		}
 		return resolved{LLM: &agents.LLMOptions{
 			BaseURL: p.BaseURL,
@@ -175,10 +190,30 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 		// The step's env reaches the CLI as well. An agent CLI is a program on
 		// this machine, and a skill that tells it to call an API needs that
 		// API's token in the process that actually makes the call.
-		env, err := workflow.ResolveEnv(stepEnv)
+		//
+		// The provider key variables are the exception: they come from the
+		// platform (keys), never the workflow's or the step's `env:`, and an
+		// organization's step gets its project's own or none — never this
+		// process's (byok.go).
+		if p.APIKeyEnv != "" && keys.isolated && keys.platform[p.APIKeyEnv] == "" {
+			return resolved{}, keys.missingKey(fmt.Sprintf("provider %q", p.Name), p.APIKeyEnv)
+		}
+		names := e.providerKeyNames()
+		own := make(map[string]string, len(stepEnv))
+		for k, v := range stepEnv {
+			own[k] = v
+		}
+		for _, n := range names {
+			delete(own, n)
+			if v := keys.lookup(n); v != "" && !keys.isolated {
+				own[n] = v
+			}
+		}
+		env, err := workflow.ResolveEnv(own)
 		if err != nil {
 			return resolved{}, fmt.Errorf("step %s: %w", step.ID, err)
 		}
+		env = append(env, e.isolationEnv(keys)...)
 		// Devin discovers skills natively from <workdir>/.devin/skills, so the
 		// step's skills are put where it looks, not only described in the soul.
 		if agentadapter.IsDevin(p.Preset, p.Command) {

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"github.com/muthuishere/wfnexus/apps/api/internal/skills"
 	"strings"
@@ -290,15 +291,15 @@ func TestADefaultClassifierStandsInForAStepThatNamesNone(t *testing.T) {
 	c.Classifiers.Add(catalog.Classifier{Name: "ts", Backend: "typesafe", Model: "jev-1.13"}, "test")
 	e := testEngine(t, c)
 	e.cfg.DefaultClassifier = "ts"
-	if _, err := e.classifierFor(&workflow.Step{ID: "d"}); err != nil {
+	if _, err := e.classifierFor(context.Background(), &workflow.Step{ID: "d"}, ""); err != nil {
 		t.Fatalf("the default classifier was not used: %v", err)
 	}
 	e.cfg.DefaultClassifier = "missing"
-	if _, err := e.classifierFor(&workflow.Step{ID: "d"}); err == nil {
+	if _, err := e.classifierFor(context.Background(), &workflow.Step{ID: "d"}, ""); err == nil {
 		t.Fatal("an unknown default classifier must be refused, not replaced by the endpoint")
 	}
 	// A step's own classifier still wins over the default.
-	if _, err := e.classifierFor(&workflow.Step{ID: "d", Classifier: "ts"}); err != nil {
+	if _, err := e.classifierFor(context.Background(), &workflow.Step{ID: "d", Classifier: "ts"}, ""); err != nil {
 		t.Fatal(err)
 	}
 }

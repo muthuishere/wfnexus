@@ -4,7 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
+	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 	tn "github.com/muthuishere/toolnexus/golang"
@@ -53,7 +54,7 @@ func (e *Engine) decide(ctx context.Context, runID uuid.UUID, step *workflow.Ste
 	if err != nil {
 		return nil, nil, err
 	}
-	c, err := e.classifierFor(step)
+	c, err := e.classifierFor(ctx, step, e.projectOfRun(ctx, runID))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -102,7 +103,7 @@ func (e *Engine) decide(ctx context.Context, runID uuid.UUID, step *workflow.Ste
 	return rec, vals, nil
 }
 
-// classifierFor builds the judge a step asked for.
+// classifierFor builds the judge a step asked for, for a run of project.
 //
 // A step's `classifier:` names a registry entry — any JEV model an install has
 // configured. It used to be validated at load and then IGNORED: every decide
@@ -113,10 +114,55 @@ func (e *Engine) decide(ctx context.Context, runID uuid.UUID, step *workflow.Ste
 // The default: systemone over OpenRouter with typesafe/jev-1.13; the library's
 // own default base 400s ("Unknown model"), so base URL and model are always set
 // explicitly. Verified in spikes/04-classifier.
-func (e *Engine) classifierFor(step *workflow.Step) (*tn.Classifier, error) {
+//
+// THE KEY IS THE RUN'S PROJECT'S (byok.go): it is looked up in the project's
+// env (an organization's own, with its own endpoint in
+// WFX_CLASSIFIER_BASE_URL), and — for a default-tenant project only — then
+// in this process's environment. It is handed to THIS client, per call, on
+// its transport. It is never put in the process environment: an os.Setenv
+// is process-wide, and one project's key would be read by every other
+// project's judge after it.
+func (e *Engine) classifierFor(ctx context.Context, step *workflow.Step, project string) (*tn.Classifier, error) {
 	if e.classifierOpts != nil {
 		return tn.CreateClassifier(*e.classifierOpts)
 	}
+	opts, keyEnv, err := e.classifierOptions(step)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := e.keysFor(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	if v := keys.platform["WFX_CLASSIFIER_BASE_URL"]; v != "" {
+		opts.BaseURL = v
+	}
+	if keys.isolated {
+		// A header that expands ${VAR} would read this process's
+		// environment, which is never an organization's.
+		for k, v := range opts.Headers {
+			if strings.Contains(v, "$") {
+				delete(opts.Headers, k)
+			}
+		}
+	}
+	if keyEnv != "" {
+		key := keys.lookup(keyEnv)
+		if key == "" && keys.isolated {
+			return nil, keys.missingKey("the classifier", keyEnv)
+		}
+		// The key names a variable the client would read from this process;
+		// it is given here instead, so no process value reaches the call.
+		opts.APIKeyEnv = keyEnv
+		opts.HTTPClient = &http.Client{Transport: keyedTransport{key: key}}
+	}
+	return tn.CreateClassifier(opts)
+}
+
+// classifierOptions is the client options and the key variable's NAME for a
+// step's classifier: its registry entry, the operator's default entry, or the
+// configured default endpoint.
+func (e *Engine) classifierOptions(step *workflow.Step) (tn.ClassifierOptions, string, error) {
 	name := ""
 	if step != nil {
 		name = step.Classifier
@@ -129,41 +175,16 @@ func (e *Engine) classifierFor(step *workflow.Step) (*tn.Classifier, error) {
 	if name != "" {
 		entry, err := e.Catalog().Classifiers.Require(name)
 		if err != nil {
-			return nil, err
+			return tn.ClassifierOptions{}, "", err
 		}
-		opts, keyEnv, err := judge.Options(entry)
-		if err != nil {
-			return nil, err
-		}
-		e.keyFromStore(keyEnv)
-		return tn.CreateClassifier(opts)
+		return judge.Options(entry)
 	}
-	e.keyFromStore(e.cfg.ClassifierAPIKeyEnv)
-	return tn.CreateClassifier(tn.ClassifierOptions{
+	return tn.ClassifierOptions{
 		Style:     tn.StyleSystemOne,
 		BaseURL:   e.cfg.ClassifierBaseURL,
 		Model:     e.cfg.ClassifierModel,
 		APIKeyEnv: e.cfg.ClassifierAPIKeyEnv,
-	})
-}
-
-// keyFromStore makes a classifier key held in the platform's env store
-// visible to the classifier, which reads its key only from the process
-// environment by NAME. Under launchd the process has none of the operator's
-// shell variables, so every judge ran keyless and TypeSafe answered 403 while
-// the key sat in `wfx env` (2026-09-27). Only the system scope is used: a
-// judge is not a project's. The value is never logged or returned.
-func (e *Engine) keyFromStore(name string) {
-	if name == "" || os.Getenv(name) != "" {
-		return
-	}
-	sys, err := e.platformEnv(context.Background(), "")
-	if err != nil {
-		return
-	}
-	if v := sys[name]; v != "" {
-		_ = os.Setenv(name, v)
-	}
+	}, e.cfg.ClassifierAPIKeyEnv, nil
 }
 
 // decideGate reports whether a gate's condition is met by the answers.

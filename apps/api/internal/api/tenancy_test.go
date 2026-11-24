@@ -223,6 +223,10 @@ func orgBuildReset(t *testing.T, db *sql.DB) string {
 // (orgOnBothStores) under subtests named "pg/…" and "sqlite/…".
 var orgStoreKind = "pg"
 
+// orgFixtureRegistries, when set, is the registries file the fixture's
+// server loads (providers and classifiers).
+var orgFixtureRegistries string
+
 // orgOnBothStores runs test once on each store.
 func orgOnBothStores(t *testing.T, test func(t *testing.T)) {
 	for _, kind := range []string{"pg", "sqlite"} {
@@ -396,6 +400,11 @@ func newOrgFixture(t *testing.T, cfgFile string) *orgFixture {
 		cfg = orgGuardConfig(t, cfgFile)
 	}
 	cfg.Addr, cfg.WorkDir, cfg.WorkflowsDir = addr, work, filepath.Join(root, "local")
+	// A test that needs providers or classifiers of its own names a
+	// registries file (byok_test.go).
+	if orgFixtureRegistries != "" {
+		cfg.RegistriesPath = orgFixtureRegistries
+	}
 	// Workflow memory lives beside the artifact directory (Engine.MemoryRoot);
 	// keep both inside the temp dir.
 	cfg.ArtifactDir = filepath.Join(root, "data", "artifacts")

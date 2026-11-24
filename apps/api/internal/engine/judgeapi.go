@@ -34,12 +34,12 @@ type JudgeResult struct {
 // are scrubbed from what runs see, and must stay so), so instead of handing a
 // step the file paths and the key, the step asks the server and the key never
 // leaves this process.
-func (e *Engine) Judge(ctx context.Context, name string, questions map[string]workflow.Question, items []JudgeItem, bands judge.Bands, parallel int) ([]JudgeResult, *float64, error) {
+func (e *Engine) Judge(ctx context.Context, project, name string, questions map[string]workflow.Question, items []JudgeItem, bands judge.Bands, parallel int) ([]JudgeResult, *float64, error) {
 	tq, err := judge.Questions(questions)
 	if err != nil {
 		return nil, nil, err
 	}
-	c, err := e.classifierFor(&workflow.Step{Classifier: name})
+	c, err := e.classifierFor(ctx, &workflow.Step{Classifier: name}, project)
 	if err != nil {
 		return nil, nil, err
 	}

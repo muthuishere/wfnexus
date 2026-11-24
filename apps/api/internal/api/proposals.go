@@ -63,7 +63,7 @@ func (s *Server) openProposal(ctx context.Context, t engine.WorkflowTarget, kind
 		Branch: opened.Branch, Base: opened.Base, Commit: opened.Commit, PRURL: opened.PRURL,
 		Note: opened.Note, CreatedBy: by.ID,
 	}
-	rev := s.eng.ReviewProposal(ctx, diff, validation)
+	rev := s.eng.ReviewProposal(ctx, t.Project, diff, validation)
 	p.ReviewVerdict, p.ReviewReason, p.ReviewScore = rev.Verdict, rev.Reason, rev.Score
 	if err := s.store.CreateProposal(ctx, p); err != nil {
 		return nil, err

@@ -18,6 +18,10 @@ type judgeRequest struct {
 	Items      []engine.JudgeItem           `json:"items"`
 	Bands      *judge.Bands                 `json:"bands,omitempty"`
 	Parallel   int                          `json:"parallel,omitempty"`
+	// Project is whose classifier key and endpoint the judge uses (byok):
+	// a step running `wfx judge` sends its run's project (WFX_PROJECT).
+	// Empty is the default tenant's.
+	Project string `json:"project,omitempty"`
 }
 
 // maxJudgeItems bounds one request; the CLI batches larger inputs.
@@ -50,7 +54,11 @@ func (s *Server) judgeItems(w http.ResponseWriter, r *http.Request) {
 	if req.Parallel <= 0 || req.Parallel > 16 {
 		req.Parallel = 8
 	}
-	results, cost, err := s.eng.Judge(r.Context(), req.Classifier, req.Questions, req.Items, bands, req.Parallel)
+	if req.Project != "" && !s.inScope(r, req.Project) {
+		notFound(w)
+		return
+	}
+	results, cost, err := s.eng.Judge(r.Context(), req.Project, req.Classifier, req.Questions, req.Items, bands, req.Parallel)
 	if err != nil {
 		writeErr(w, 400, err)
 		return

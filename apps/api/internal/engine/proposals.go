@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"fmt"
-	"github.com/muthuishere/wfnexus/apps/api/internal/judge"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,27 +108,26 @@ func (e *Engine) ProposalAutoApprove() float64 { return e.cfg.ProposalAutoApprov
 // ReviewUnreviewed is the answer when there is nobody to ask.
 func ReviewUnreviewed(why string) Review { return Review{Verdict: "unreviewed", Reason: why} }
 
-// classifierConfigured says whether a review can be asked for at all: a test
-// override, or the default endpoint with its key present. The key is looked
-// up by NAME and its value never read beyond "is it set".
-func (e *Engine) classifierConfigured() bool {
+// classifierConfigured says whether a review can be asked for at all, for a
+// proposal of project: a test override, or an endpoint with its key present
+// where that project reads keys (byok.go). The value is never read beyond
+// "is it set".
+func (e *Engine) classifierConfigured(ctx context.Context, project string) bool {
 	if e.classifierOpts != nil {
 		return true
 	}
-	if e.cfg.DefaultClassifier != "" {
-		entry, ok := e.Catalog().Classifiers.Get(e.cfg.DefaultClassifier)
-		if !ok {
-			return false
-		}
-		_, keyEnv, err := judge.Options(entry)
-		e.keyFromStore(keyEnv)
-		return err == nil && (keyEnv == "" || os.Getenv(keyEnv) != "")
-	}
-	if e.cfg.ClassifierBaseURL == "" || e.cfg.ClassifierModel == "" {
+	if e.cfg.DefaultClassifier == "" && (e.cfg.ClassifierBaseURL == "" || e.cfg.ClassifierModel == "") {
 		return false
 	}
-	e.keyFromStore(e.cfg.ClassifierAPIKeyEnv)
-	return e.cfg.ClassifierAPIKeyEnv == "" || os.Getenv(e.cfg.ClassifierAPIKeyEnv) != ""
+	_, keyEnv, err := e.classifierOptions(nil)
+	if err != nil {
+		return false
+	}
+	keys, err := e.keysFor(ctx, project)
+	if err != nil {
+		return false
+	}
+	return keyEnv == "" || keys.lookup(keyEnv) != ""
 }
 
 // proposalQuestion is the one question asked of every proposal.
@@ -154,11 +152,11 @@ func proposalQuestions() map[string]tn.Question {
 // over a proposal's diff and its validation result. It advises; it never
 // fails a proposal: no classifier, or a classifier that errs, is
 // "unreviewed" with the reason.
-func (e *Engine) ReviewProposal(ctx context.Context, diff, validation string) Review {
-	if !e.classifierConfigured() {
+func (e *Engine) ReviewProposal(ctx context.Context, project, diff, validation string) Review {
+	if !e.classifierConfigured(ctx, project) {
 		return ReviewUnreviewed("no classifier configured")
 	}
-	c, err := e.classifierFor(nil)
+	c, err := e.classifierFor(ctx, nil, project)
 	if err != nil {
 		return ReviewUnreviewed("classifier unavailable: " + scrub(err.Error()))
 	}

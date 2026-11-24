@@ -65,6 +65,11 @@ func (e *Engine) platformEnv(ctx context.Context, project string) (map[string]st
 		// rather than silently running without it.
 		return nil, nil
 	}
+	// An organization's project has its own env and nothing of the
+	// operator's system scope, where the company's keys live (byok.go).
+	if project != "" && e.projectIsolated(ctx, project) {
+		return e.store.EnvFor(ctx, e.secrets, model.ScopeProject, project)
+	}
 	sys, err := e.store.EnvFor(ctx, e.secrets, model.ScopeSystem, "")
 	if err != nil {
 		return nil, err

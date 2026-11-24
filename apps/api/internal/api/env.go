@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -71,6 +72,7 @@ func (s *Server) putEnv(w http.ResponseWriter, r *http.Request, scope, name stri
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	auditEnv(r, "set", scope, name, b.Key, b.isSecret())
 	// Deliberately not echoing the value back. A write confirmation carrying
 	// the secret is how it ends up in a browser's network log.
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": b.Key, "secret": b.isSecret()})
@@ -85,5 +87,25 @@ func (s *Server) removeEnv(w http.ResponseWriter, r *http.Request, scope, name, 
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	auditEnv(r, "deleted", scope, name, key, false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// auditEnv writes who changed which variable where — the actor, the scope,
+// the project, the variable's NAME and whether it is secret (a project's own
+// model and judge keys live here, byok). Never the value.
+func auditEnv(r *http.Request, what, scope, project, key string, secret bool) {
+	actor := "loopback"
+	if sub, ok := SubjectFrom(r.Context()); ok {
+		actor = sub.Name
+	}
+	where := scope
+	if project != "" {
+		where = scope + " " + project
+	}
+	if what == "deleted" {
+		log.Printf("env: AUDIT %q deleted %q in %s", actor, key, where)
+		return
+	}
+	log.Printf("env: AUDIT %q set %q in %s (secret=%v)", actor, key, where, secret)
 }
