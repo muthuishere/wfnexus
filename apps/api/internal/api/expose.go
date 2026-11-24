@@ -696,8 +696,26 @@ func (s *Server) issueExpose(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Rotate bool `json:"rotate"`
+		// SigningSecret is a hook's HMAC key supplied by its sender
+		// (hooksecret.go); absent, one is generated.
+		SigningSecret *string `json:"signingSecret"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	supplied := ""
+	if body.SigningSecret != nil {
+		switch {
+		case kind != store.ExposeHook:
+			writeErr(w, http.StatusBadRequest, errSuppliedSecretKind)
+			return
+		case validSuppliedSecret(*body.SigningSecret) != nil:
+			writeErr(w, http.StatusBadRequest, errSuppliedSecretShape)
+			return
+		case s.eng.Secrets() == nil:
+			writeErr(w, http.StatusBadRequest, errSuppliedSecretNoKey)
+			return
+		}
+		supplied = *body.SigningSecret
+	}
 	project := s.eng.ProjectFor(name)
 	act, err := s.store.ActiveExposeTokens(r.Context(), project, &name)
 	if err != nil {
@@ -717,9 +735,12 @@ func (s *Server) issueExpose(w http.ResponseWriter, r *http.Request) {
 	}
 	signing := ""
 	if kind == store.ExposeHook {
-		if signing, err = s.issueSigning(r.Context(), tok.ID); err != nil {
+		if signing, err = s.issueSigning(r.Context(), tok.ID, supplied); err != nil {
 			writeErr(w, 500, err)
 			return
+		}
+		if supplied != "" {
+			auditSuppliedSecret(r, project, name, body.Rotate)
 		}
 	}
 	v, err := s.exposeView(r, project, name)
@@ -728,7 +749,9 @@ func (s *Server) issueExpose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v["token"] = secret
-	if signing != "" {
+	if supplied != "" {
+		v["signingSecretSupplied"] = true // the sender has it; never echoed
+	} else if signing != "" {
 		v["signingSecret"] = signing
 	} else if kind == store.ExposeHook {
 		v["signingNote"] = "the server has no secret key (WFX_SECRET_KEY), so signed hooks are off: use the bearer token"
@@ -742,17 +765,21 @@ func (s *Server) issueExpose(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, v)
 }
 
-// issueSigning makes a hook token's HMAC signing secret, stores it sealed and
-// returns the plaintext (shown once). No server key: "" and no error — the
-// hook still works with its bearer token.
-func (s *Server) issueSigning(ctx context.Context, tokenID string) (string, error) {
+// issueSigning stores a hook token's HMAC signing secret sealed and returns
+// the plaintext (shown once): supplied when the sender gave one, generated
+// otherwise. No server key: "" and no error — the hook still works with its
+// bearer token.
+func (s *Server) issueSigning(ctx context.Context, tokenID, supplied string) (string, error) {
 	box := s.eng.Secrets()
 	if box == nil {
 		return "", nil
 	}
-	secret, err := newSigningSecret()
-	if err != nil {
-		return "", err
+	secret := supplied
+	if secret == "" {
+		var err error
+		if secret, err = newSigningSecret(); err != nil {
+			return "", err
+		}
 	}
 	sealed, err := box.Seal(secret)
 	if err != nil {
