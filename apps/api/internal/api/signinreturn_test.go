@@ -126,3 +126,15 @@ func TestSignInReturnCannotBeChangedBetweenStartAndCallback(t *testing.T) {
 		t.Fatalf("the callback's own query or cookies moved the return: %d %q", w.Code, w.Header().Get("Location"))
 	}
 }
+
+// The callback checks the return again: even a ticket this server signed that
+// carries another origin (an older build, a key leak) lands on "/".
+func TestSignInReturnIsCheckedAgainAtTheCallback(t *testing.T) {
+	h := oidcServer(t, newMockOP(t, "s3cret-value"))
+	for _, ret := range []string{"//evil.example", "https://evil.example", `/\evil.example`} {
+		w := oauthFlowReturn(t, h, "/projects", "", reseal(fixedJWTKey, func(tk *oauthTicket) { tk.Return = ret }))
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" {
+			t.Fatalf("a signed ticket returning to %q: %d Location %q", ret, w.Code, w.Header().Get("Location"))
+		}
+	}
+}
