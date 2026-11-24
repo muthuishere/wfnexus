@@ -665,3 +665,84 @@ func (e *Engine) stageOrgFiles(ctx context.Context, runID uuid.UUID, def *workfl
 	e.mu.Unlock()
 	return nil
 }
+
+// maxCopyOut caps a file the step user hands the server (an attachment).
+const maxCopyOut = 64 << 20
+
+// asStepOut is asStep with stdout alone returned, capped at max bytes.
+func (o *orgExec) asStepOut(ctx context.Context, dir string, stdin io.Reader, max int64, argv ...string) ([]byte, error) {
+	c, drop, err := o.command(ctx, dir, argv, orgToolEnv(dir))
+	if err != nil {
+		return nil, err
+	}
+	defer drop()
+	c.Stdin = stdin
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	out, err := c.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.Start(); err != nil {
+		return nil, err
+	}
+	b, rerr := io.ReadAll(io.LimitReader(out, max+1))
+	_, _ = io.Copy(io.Discard, out)
+	if err := c.Wait(); err != nil {
+		if r := helperRefused(err, stderr.String()); r != nil {
+			return nil, r
+		}
+		return nil, fmt.Errorf("%s: %v: %s", filepath.Base(argv[0]), err, bytes.TrimSpace(stderr.Bytes()))
+	}
+	if rerr != nil {
+		return nil, rerr
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("more than %d bytes", max)
+	}
+	return b, nil
+}
+
+// orgCopyOut is a file of an organization's workspace, read BY THE STEP
+// USER and handed to the server as a private copy: whatever the step swaps
+// the path for, the bytes are only what the step user could read.
+func (e *Engine) orgCopyOut(ctx context.Context, workdir, path string) (string, func(), error) {
+	org, err := e.orgExec()
+	if err != nil {
+		return "", nil, err
+	}
+	b, err := org.asStepOut(ctx, workdir, nil, maxCopyOut, "/bin/sh", "-c", `exec cat -- "$0"`, path)
+	if err != nil {
+		return "", nil, fmt.Errorf("attachment: %w", err)
+	}
+	dir, err := os.MkdirTemp("", "wfx-attach-")
+	if err != nil {
+		return "", nil, err
+	}
+	done := func() { os.RemoveAll(dir) }
+	p := filepath.Join(dir, filepath.Base(path))
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		done()
+		return "", nil, err
+	}
+	return p, done, nil
+}
+
+// orgTarOut is the archive's files of an organization's workspace, packed
+// BY THE STEP USER (busybox tar, links stored as links), read back as tar
+// entries: the server never opens a workspace file by path.
+func (e *Engine) orgTarOut(ctx context.Context, ws string, rels []string) (*tar.Reader, error) {
+	org, err := e.orgExec()
+	if err != nil {
+		return nil, err
+	}
+	if len(rels) == 0 {
+		return tar.NewReader(bytes.NewReader(nil)), nil
+	}
+	list := strings.Join(rels, "\n") + "\n"
+	b, err := org.asStepOut(ctx, ws, strings.NewReader(list), 1<<30, "/bin/busybox", "tar", "-c", "-f", "-", "-T", "-")
+	if err != nil {
+		return nil, fmt.Errorf("archive: %w", err)
+	}
+	return tar.NewReader(bytes.NewReader(b)), nil
+}

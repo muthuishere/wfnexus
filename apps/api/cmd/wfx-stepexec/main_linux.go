@@ -41,6 +41,11 @@ import (
 
 const childFlag = "--child-stage"
 
+// killAfter is how long a step has to stop after the server's signal before
+// the supervisor kills its whole tree. Shorter than the server's own grace
+// (the engine's WaitDelay, the bash tool's KillGraceMs).
+const killAfter = 2 * time.Second
+
 func main() {
 	// Every credential and prctl below is applied to this thread and the
 	// exec happens from it.
@@ -135,11 +140,23 @@ func supervise(args []string) int {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	var werr error
+	var force <-chan time.Time
 loop:
 	for {
 		select {
 		case s := <-sigs:
 			_ = syscall.Kill(-pgid, s.(syscall.Signal))
+			// A step that ignores the signal is killed shortly after, by
+			// this process, before the server's own kill takes this
+			// process (and with it the means to reap) away.
+			if force == nil {
+				force = time.After(killAfter)
+			}
+		case <-force:
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			for _, pid := range childrenOf(os.Getpid()) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
 		case werr = <-done:
 			break loop
 		}

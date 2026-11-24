@@ -391,6 +391,10 @@ func (e *Engine) archiveRunDir(ctx context.Context, runID uuid.UUID) error {
 	if r, err := filepath.Rel(ws, filepath.Join(e.cfg.WorkDir, runID.String(), "calls")); err == nil && !strings.HasPrefix(r, "..") {
 		callsRel = filepath.ToSlash(r)
 	}
+	// An organization's workspace is packed by the step user: the server
+	// opens nothing in it by path (stepuid.go).
+	org := orgPath(ws)
+	var orgRels []string
 	for _, rel := range candidates {
 		if seen[rel] || excludedPath(rel) {
 			continue
@@ -399,6 +403,12 @@ func (e *Engine) archiveRunDir(ctx context.Context, runID uuid.UUID) error {
 			continue
 		}
 		seen[rel] = true
+		if org {
+			if !strings.ContainsAny(rel, "\n\r") {
+				orgRels = append(orgRels, rel)
+			}
+			continue
+		}
 		full := filepath.Join(ws, rel)
 		fi, err := os.Lstat(full)
 		if err != nil || fi.IsDir() {
@@ -424,6 +434,49 @@ func (e *Engine) archiveRunDir(ctx context.Context, runID uuid.UUID) error {
 			}
 		}
 		m.Files = append(m.Files, rel)
+	}
+	if org {
+		tr, err := e.orgTarOut(ctx, ws, orgRels)
+		if err != nil {
+			return err
+		}
+		want := map[string]bool{}
+		for _, r := range orgRels {
+			want[filepath.ToSlash(filepath.Clean(r))] = true
+		}
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("archive: %w", err)
+			}
+			name := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(h.Name)), "./")
+			if !want[name] {
+				continue
+			}
+			want[name] = false
+			switch {
+			case h.Typeflag == tar.TypeSymlink:
+				if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: "files/" + name, Linkname: h.Linkname, Mode: 0o777, ModTime: h.ModTime}); err != nil {
+					return err
+				}
+			case h.Typeflag != tar.TypeReg:
+				continue
+			case h.Size > artifactMaxFile:
+				m.Skipped = append(m.Skipped, skipped{name, fmt.Sprintf("larger than %d MB (%d bytes)", artifactMaxFile>>20, h.Size)})
+				continue
+			default:
+				if err := tw.WriteHeader(&tar.Header{Name: "files/" + name, Mode: h.Mode & 0o777, Size: h.Size, ModTime: h.ModTime}); err != nil {
+					return err
+				}
+				if _, err := io.Copy(tw, tr); err != nil {
+					return err
+				}
+			}
+			m.Files = append(m.Files, name)
+		}
 	}
 	if len(patch) > 0 {
 		if err := tarBytes(tw, "changes.patch", patch); err != nil {

@@ -428,6 +428,9 @@ func (e *Engine) buildToolkit(ctx context.Context, label string, skillNames, too
 		builtins.Shell = sh.argv
 		builtins.BaseDir = sh.base
 		builtins.ConfineToBaseDir = true
+		// longer than the helper's own kill (killAfter), so a cancelled
+		// command's whole tree is killed and reaped by the helper
+		builtins.KillGraceMs = 5000
 	} else if runID, ok := stepRunFrom(ctx); ok && usesBuiltins(tools) && e.runIsolated(ctx, runID) {
 		return nil, fmt.Errorf("%s: an organization's agent tools run only as the step user", label)
 	}

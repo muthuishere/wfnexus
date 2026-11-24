@@ -400,6 +400,16 @@ func (e *Engine) runSend(ctx context.Context, runID uuid.UUID, step *workflow.St
 		if err != nil {
 			return nil, err
 		}
+		if a.Path != "" && orgPath(data.WorkDir) {
+			// An organization's file is read by the step user, never by
+			// the server through a path the step can swap (stepuid.go).
+			p, done, err := e.orgCopyOut(ctx, data.WorkDir, a.Path)
+			if err != nil {
+				return nil, err
+			}
+			defer done()
+			a.Path = p
+		}
 		if a.Path != "" {
 			clean, done, err := scrubAttachment(a.Path, secrets)
 			if err != nil {
