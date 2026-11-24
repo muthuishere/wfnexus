@@ -105,8 +105,23 @@ Terminals sign in with `+"`wfx login --url http://%s`"+`, approved from that bro
 // A database that has users: the credentials are ignored and the server
 // starts as usual.
 func bootstrapSupplied(ctx context.Context, st *store.Store) (bool, error) {
-	creds, err := readBootstrapCredentials()
-	if err != nil || creds == nil {
+	supplied := takeBootstrapEnv()
+	if supplied == nil {
+		return false, nil
+	}
+	// The user count FIRST: on an install that has users the variables mean
+	// nothing, so they are not read or checked at all — a leftover _FILE
+	// naming a file that is gone must not stop a running install booting.
+	n, err := st.CountUsers(ctx)
+	if err != nil {
+		return false, fmt.Errorf("identity: %w", err)
+	}
+	if n > 0 {
+		log.Printf("auth: bootstrap admin credentials ignored: this install already has users")
+		return false, nil
+	}
+	creds, err := supplied.read()
+	if err != nil {
 		return false, err
 	}
 	return createSuppliedAdmin(ctx, st, creds)
@@ -131,26 +146,38 @@ type bootstrapCredentials struct {
 // a sign-in through a provider names its accounts ("bob@sso").
 var bootstrapUserName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-// readBootstrapCredentials reads the supplied credentials, if any, and
-// removes all three variables from this process's environment. nil when no
-// password was supplied (today's behaviour). Every error names the variable,
-// never the value.
-func readBootstrapCredentials() (*bootstrapCredentials, error) {
-	user := os.Getenv(envBootstrapUser)
-	file, fileSet := os.LookupEnv(envBootstrapPasswordFile)
-	value, valueSet := os.LookupEnv(envBootstrapPassword)
+// suppliedBootstrap is what the variables said, before anything is read.
+type suppliedBootstrap struct {
+	user, file, value string
+	fileSet, valueSet bool
+}
+
+// takeBootstrapEnv takes the three variables out of this process's
+// environment — always, so no step ever inherits them — and returns what
+// they said; nil when no password was supplied (today's behaviour).
+func takeBootstrapEnv() *suppliedBootstrap {
+	b := &suppliedBootstrap{user: os.Getenv(envBootstrapUser)}
+	b.file, b.fileSet = os.LookupEnv(envBootstrapPasswordFile)
+	b.value, b.valueSet = os.LookupEnv(envBootstrapPassword)
 	for _, k := range []string{envBootstrapUser, envBootstrapPasswordFile, envBootstrapPassword} {
 		_ = os.Unsetenv(k)
 	}
-	if !(fileSet && file != "") && !valueSet {
-		if user != "" {
+	if !(b.fileSet && b.file != "") && !b.valueSet {
+		if b.user != "" {
 			log.Printf("auth: %s is set but no bootstrap password was supplied: ignored", envBootstrapUser)
 		}
-		return nil, nil
+		return nil
 	}
-	password := value
-	if fileSet && file != "" {
-		raw, err := os.ReadFile(file)
+	return b
+}
+
+// read reads and checks the supplied credentials. Every error names the
+// variable, never a value — not the password, and not the user name either,
+// which somebody may have pasted the password into.
+func (b *suppliedBootstrap) read() (*bootstrapCredentials, error) {
+	password := b.value
+	if b.fileSet && b.file != "" {
+		raw, err := os.ReadFile(b.file)
 		if err != nil {
 			return nil, fmt.Errorf("identity: %s cannot be read: %w", envBootstrapPasswordFile, err)
 		}
@@ -159,11 +186,12 @@ func readBootstrapCredentials() (*bootstrapCredentials, error) {
 	if password == "" {
 		return nil, fmt.Errorf("identity: the bootstrap admin password supplied is empty")
 	}
+	user := b.user
 	if user == "" {
 		user = "admin"
 	}
 	if !bootstrapUserName.MatchString(user) {
-		return nil, fmt.Errorf("identity: %s %q is not a legal user name (letters, digits, dot, dash, underscore; at most 64)", envBootstrapUser, user)
+		return nil, fmt.Errorf("identity: %s is not a legal user name (letters, digits, dot, dash, underscore; at most 64)", envBootstrapUser)
 	}
 	return &bootstrapCredentials{user: user, password: password}, nil
 }
@@ -174,14 +202,6 @@ func readBootstrapCredentials() (*bootstrapCredentials, error) {
 // existing password changes. Nothing about the password is ever printed or
 // logged — not the value, not its length.
 func createSuppliedAdmin(ctx context.Context, st *store.Store, c *bootstrapCredentials) (bool, error) {
-	n, err := st.CountUsers(ctx)
-	if err != nil {
-		return false, fmt.Errorf("identity: %w", err)
-	}
-	if n > 0 {
-		log.Printf("auth: bootstrap admin credentials ignored: this install already has users")
-		return false, nil
-	}
 	for name, perms := range api.DefaultRoles() {
 		if err := st.UpsertRole(ctx, name, perms); err != nil {
 			return false, fmt.Errorf("identity: seeding role %s: %w", name, err)
@@ -193,17 +213,21 @@ func createSuppliedAdmin(ctx context.Context, st *store.Store, c *bootstrapCrede
 	if auth.ValidatePassword(c.password) != nil {
 		log.Printf("auth: WARN bootstrap password below policy (user %s)", c.user)
 	}
-	admin := &store.User{Name: c.user, DisplayName: c.user, Role: api.RoleSuperadmin}
-	if err := st.CreateUser(ctx, admin); err != nil {
-		return false, fmt.Errorf("identity: creating the first admin: %w", err)
-	}
 	hash, err := auth.HashPassword(c.password)
 	if err != nil {
-		return false, fmt.Errorf("identity: hashing the bootstrap password: %w", err)
+		return false, errors.New("identity: hashing the bootstrap password failed")
 	}
-	// No forced change: the operator chose this password.
-	if err := st.SetPassword(ctx, admin.Name, hash, false); err != nil {
-		return false, fmt.Errorf("identity: storing the bootstrap password: %w", err)
+	// One transaction: the lock and the count, the user, and its password
+	// (no forced change: the operator chose it). Two first boots racing make
+	// one administrator, and none is ever left without a password.
+	admin := &store.User{Name: c.user, DisplayName: c.user, Role: api.RoleSuperadmin}
+	ok, err := st.CreateFirstUserWithPassword(ctx, admin, hash, false)
+	if err != nil {
+		return false, fmt.Errorf("identity: creating the first admin: %w", err)
+	}
+	if !ok {
+		log.Printf("auth: bootstrap admin credentials ignored: this install already has users")
+		return false, nil
 	}
 	log.Printf("auth: admin created from the supplied bootstrap credentials (user %s); restart to serve", c.user)
 	return true, nil

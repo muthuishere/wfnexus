@@ -75,6 +75,20 @@ func (s *Store) CreateUser(ctx context.Context, u *User) error {
 // with the table locked on Postgres (SQLite has a single writer), so two first
 // sign-ins at the same moment cannot both become superadmin.
 func (s *Store) CreateFirstUser(ctx context.Context, u *User) (ok bool, err error) {
+	return s.createFirstUser(ctx, u, "", false)
+}
+
+// CreateFirstUserWithPassword is CreateFirstUser with the user's password
+// hash set in the SAME transaction: a crash between the two can never leave
+// a superadmin without a password, and two first boots racing make one.
+func (s *Store) CreateFirstUserWithPassword(ctx context.Context, u *User, hash string, mustChange bool) (bool, error) {
+	if hash == "" {
+		return false, errors.New("a first user with a password needs the password's hash")
+	}
+	return s.createFirstUser(ctx, u, hash, mustChange)
+}
+
+func (s *Store) createFirstUser(ctx context.Context, u *User, hash string, mustChange bool) (ok bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -102,6 +116,12 @@ func (s *Store) CreateFirstUser(ctx context.Context, u *User) (ok bool, err erro
 		u.ID, u.Name, u.DisplayName, u.Role, u.Project,
 	).Scan(&u.ID, &u.Name, &u.DisplayName, &u.Role, &u.Project, &u.Disabled, &u.MustChange, &u.HasPassword, &u.Created); err != nil {
 		return false, err
+	}
+	if hash != "" {
+		if _, err := tx.ExecContext(ctx, s.d.q(`UPDATE users SET password_hash=$2, must_change=$3 WHERE id=$1`), u.ID, hash, mustChange); err != nil {
+			return false, err
+		}
+		u.HasPassword, u.MustChange = true, mustChange
 	}
 	return true, tx.Commit()
 }
