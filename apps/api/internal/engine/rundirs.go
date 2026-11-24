@@ -284,6 +284,17 @@ type skipped struct {
 // runWorkspace returns the run's workspace dir and its layout name, or "" when
 // there is none.
 func (e *Engine) runWorkspace(runID uuid.UUID) (string, string) {
+	// An organization's run directory is 0700 to its uid: asked through it.
+	if link := filepath.Join(e.cfg.WorkDir, runID.String()); orgDirOf(link) != "" {
+		org, err := e.orgExecFor(link)
+		if err != nil {
+			return "", ""
+		}
+		if _, err := org.asStep(context.Background(), orgDirOf(link), nil, "/bin/sh", "-c", `test -d repo`); err != nil {
+			return "", ""
+		}
+		return filepath.Join(link, "repo"), "repo"
+	}
 	for _, layout := range []string{"worktree", "repo"} {
 		p := filepath.Join(e.cfg.WorkDir, runID.String(), layout)
 		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
@@ -368,6 +379,8 @@ func (e *Engine) archiveRunDir(ctx context.Context, runID uuid.UUID) error {
 		if m.BaseSHA != "" {
 			candidates = append(candidates, list("diff", "-z", "--name-only", "--diff-filter=d", m.BaseSHA)...)
 		}
+	} else if orgPath(ws) {
+		candidates = e.orgListFiles(ctx, ws)
 	} else {
 		candidates = walkFiles(ws, "")
 	}

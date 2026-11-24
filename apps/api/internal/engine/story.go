@@ -62,46 +62,46 @@ var Verdicts = []string{"ok", "incident", "waiting", "failed"}
 type storyFiles struct {
 	dir                     string
 	summary, outcome, state string
+	// read and drop are how the server reads them back and removes them:
+	// directly for a local step; through the run's uid for an
+	// organization's (stepuid.go), whose files the server never opens.
+	read func(path string) ([]byte, bool)
+	drop func()
 }
 
-// newStoryFiles makes a step's story files: in the machine's temp dir, or,
-// for an organization's step, in the run's share directory (shareDir), where
-// the step user may write the files but never replace them (stepuid.go).
-func newStoryFiles(shareDir string) (*storyFiles, error) {
-	// Created empty so `>>` and `cat` both work from the first line.
-	create := func(dir string) error {
-		for _, n := range []string{"summary.md", "outcome", "state.json"} {
-			if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	var dir string
-	var err error
-	if shareDir != "" {
-		dir, err = shareTemp(shareDir, "story-", 0o660, create)
-	} else if dir, err = os.MkdirTemp("", "wfx-story-"); err == nil {
-		if err = create(dir); err != nil {
-			os.RemoveAll(dir)
-		}
-	}
+// newStoryFiles makes a step's story files in the machine's temp dir.
+func newStoryFiles() (*storyFiles, error) {
+	dir, err := os.MkdirTemp("", "wfx-story-")
 	if err != nil {
 		return nil, err
 	}
+	f := storyAt(dir)
+	// Created empty so `>>` and `cat` both work from the first line.
+	for _, p := range []string{f.summary, f.outcome, f.state} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			os.RemoveAll(dir)
+			return nil, err
+		}
+	}
+	f.read = func(p string) ([]byte, bool) { return readStepFile(p, maxStoryRead) }
+	f.drop = func() { os.RemoveAll(dir) }
+	return f, nil
+}
+
+func storyAt(dir string) *storyFiles {
 	return &storyFiles{
 		dir:     dir,
 		summary: filepath.Join(dir, "summary.md"),
 		outcome: filepath.Join(dir, "outcome"),
 		state:   filepath.Join(dir, "state.json"),
-	}, nil
+	}
 }
 
 func (f *storyFiles) env() map[string]string {
 	return map[string]string{EnvStepSummary: f.summary, EnvOutcome: f.outcome, EnvState: f.state}
 }
 
-func (f *storyFiles) close() { os.RemoveAll(f.dir) }
+func (f *storyFiles) close() { f.drop() }
 
 // readCapped reads a step's story file, scrubbed of the run's secrets BEFORE
 // it is cut to n bytes, so a cut cannot leave half a secret behind.
@@ -110,7 +110,11 @@ func (f *storyFiles) close() { os.RemoveAll(f.dir) }
 // server can read, or with a fifo: it is read without following a link, as
 // a regular file only, and at most maxStoryRead bytes (readStepFile).
 func readCapped(path string, n int, secrets []secretValue) string {
-	b, ok := readStepFile(path, maxStoryRead)
+	return clipStory(readStepFile, path, n, secrets)
+}
+
+func clipStory(read func(string, int64) ([]byte, bool), path string, n int, secrets []secretValue) string {
+	b, ok := read(path, maxStoryRead)
 	if !ok {
 		return ""
 	}
@@ -124,6 +128,9 @@ const summaryCutMarker = "\n\n…(truncated)"
 // state. Returns the outcome line, normalised, or "".
 func (e *Engine) collectStory(ctx context.Context, runID uuid.UUID, stepID string, f *storyFiles, out map[string]any) string {
 	secrets := e.redactions.get(runID)
+	readCapped := func(p string, n int, secrets []secretValue) string {
+		return clipStory(func(p string, _ int64) ([]byte, bool) { return f.read(p) }, p, n, secrets)
+	}
 	if s := strings.TrimSpace(readCapped(f.summary, maxSummaryBytes, secrets)); s != "" {
 		out["summary"] = s
 	}

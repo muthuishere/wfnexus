@@ -30,6 +30,9 @@ import (
 )
 
 type Engine struct {
+	// uidMu guards the run-uid table (stepuid.go, allocRunUID).
+	uidMu sync.Mutex
+
 	// redactions holds each run's sensitive values so no event stores one.
 	redactions runSecrets
 	// callFiles holds, per module call directory, the fingerprint of its

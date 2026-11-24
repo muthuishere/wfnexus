@@ -7,9 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
-
-	"github.com/muthuishere/wfnexus/apps/api/internal/stepexec"
 )
 
 // readStepFile reads a file a step may have written — or replaced with a
@@ -88,16 +88,39 @@ func stepUserCanReach(p string, stepUID, stepGID int) bool {
 	}
 }
 
-// checkShareRoot: stepexec.ShareRoot must be a real directory of this
-// process's uid that nobody else may write.
-func checkShareRoot() error {
-	fi, err := os.Lstat(stepexec.ShareRoot)
-	if err != nil || !fi.IsDir() {
-		return fmt.Errorf("%s is missing", stepexec.ShareRoot)
+// ownerOf is the uid owning p (not following a link).
+func ownerOf(p string) (int, error) {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return 0, err
+	}
+	if !fi.IsDir() {
+		return 0, fmt.Errorf("%s is not a directory", p)
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() || fi.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%s must be the server's and writable by nobody else", stepexec.ShareRoot)
+	if !ok {
+		return 0, fmt.Errorf("%s: no owner", p)
 	}
-	return nil
+	return int(st.Uid), nil
+}
+
+// uidHasProcesses says whether any live process has real uid uid.
+func uidHasProcesses(uid int) bool {
+	ents, _ := os.ReadDir("/proc")
+	want := strconv.Itoa(uid)
+	for _, e := range ents {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "status"))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if f := strings.Fields(line); len(f) >= 2 && f[0] == "Uid:" && f[1] == want {
+				return true
+			}
+		}
+	}
+	return false
 }

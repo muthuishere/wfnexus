@@ -42,14 +42,9 @@ FROM alpine:3.21
 # binary, so it is baked here rather than carried.
 RUN apk add --no-cache git bash curl ca-certificates tzdata nodejs npm python3 \
  && adduser -D -u 10001 wfx
-# An organization's steps run as wfxstep (10002), never as the server (wfx,
-# 10001): run as the server, a step reads /proc/<server>/environ, the
-# secrets key and the database. No login shell, no home. wfx is in its group,
-# which is how the server reads a step's results and removes its files.
-# (docs/step-user.md; apps/api/internal/stepexec)
-RUN addgroup -g 10002 wfxstep \
- && adduser -D -H -h /nonexistent -s /sbin/nologin -u 10002 -G wfxstep wfxstep \
- && addgroup wfx wfxstep
+# An organization's steps never run as the server (wfx, 10001): each run gets
+# its own uid/gid from 20000-29999, used by number only — there is no passwd
+# entry and none is needed (docs/step-user.md; apps/api/internal/stepexec).
 
 # opencode, so the default provider (opencode) runs IN this container. Its
 # free models (opencode Zen, `wfx models opencode-acp --free`) need no key and
@@ -115,20 +110,17 @@ ENV WFX_MODE=server \
 RUN mkdir -p /data /home/wfx/.local/share/opencode /home/wfx/.config/opencode /home/wfx/.claude \
  && chown -R wfx /data /app /home/wfx \
  && chmod 0700 /data
-# The step user's side (stepexec): the setuid helper only the server's group
-# may run; the root of every organization run directory — enter and create,
-# never list; and the server's own share root, which the step user may read
-# but never write (story and data files). The server refuses organization
-# steps when /data is readable by the step user, or any of this is not
-# exactly so.
+# The run uids' side (stepexec): the setuid helper only the server's group
+# may run, and the root of every organization run directory — root's, enter
+# only: only the helper creates or removes a run directory in it, so no run
+# can swap its own or another's. The server refuses organization steps when
+# /data is readable by a run uid, or any of this is not exactly so.
 COPY --from=api /out/wfx-stepexec /usr/local/libexec/wfx-stepexec
 RUN chown root:wfx /usr/local/libexec/wfx-stepexec \
  && chmod 4750 /usr/local/libexec/wfx-stepexec \
- && mkdir -p /var/lib/wfx-steps /var/lib/wfx-stepshare \
- && chown root:wfxstep /var/lib/wfx-steps \
- && chmod 0730 /var/lib/wfx-steps \
- && chown wfx:wfxstep /var/lib/wfx-stepshare \
- && chmod 2750 /var/lib/wfx-stepshare \
+ && mkdir -p /var/lib/wfx-steps \
+ && chown root:root /var/lib/wfx-steps \
+ && chmod 0711 /var/lib/wfx-steps \
  && chmod 0711 /home/wfx /home/wfx/.local /home/wfx/.local/share \
  && chmod 0700 /home/wfx/.claude /home/wfx/.config /home/wfx/.local/share/opencode
 USER wfx

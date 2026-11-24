@@ -147,6 +147,7 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 			BaseURL: url,
 			Style:   tn.ClientStyle("openai"),
 			Model:   "mock",
+			APIKey:  e.mock.Token(),
 			// A KNOWN zero, not an unknown: the mock calls nothing and bills
 			// nothing, and an eval matrix should say $0.00 for it, not "?".
 		}, Label: "mock", Close: noClose, Price: pricing{Known: true, Source: "mock"}}, nil
@@ -205,7 +206,7 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 		var org *orgExec
 		if keys.isolated {
 			var err error
-			if org, err = e.orgExec(); err != nil {
+			if org, err = e.orgExecFor(workdir); err != nil {
 				return resolved{}, fmt.Errorf("step %s: %w", step.ID, err)
 			}
 		}
@@ -273,6 +274,21 @@ func localProvider(p catalog.Provider, stepModel, workdir string, env []string, 
 	if err != nil {
 		return resolved{}, err
 	}
+	// An organization's workspace is not the server's to write: the
+	// adapter's own files (the rendered prompt) go to a private scratch dir
+	// of the server's; the agent itself still works in the workspace (the
+	// helper's --workdir, an ACP session's cwd).
+	adapterDir := workdir
+	if org != nil {
+		scratch, err := os.MkdirTemp("", "wfx-agent-")
+		if err != nil {
+			closeAgent()
+			return resolved{}, err
+		}
+		adapterDir = scratch
+		inner := closeAgent
+		closeAgent = func() { inner(); os.RemoveAll(scratch) }
+	}
 	var reported *cliUsage
 	if cs, ok := agent.(*agentadapter.ClaudeStream); ok {
 		reported = &cliUsage{source: p.Name}
@@ -281,7 +297,7 @@ func localProvider(p catalog.Provider, stepModel, workdir string, env []string, 
 	ad := agentadapter.New(agentadapter.Options{
 		Agent:          agent,
 		Model:          model,
-		Workdir:        workdir,
+		Workdir:        adapterDir,
 		Timeout:        time.Duration(p.TimeoutSec) * time.Second,
 		AttemptTimeout: time.Duration(p.AttemptTimeoutSec) * time.Second,
 		Repairs:        p.Repairs,

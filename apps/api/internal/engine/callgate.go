@@ -12,8 +12,11 @@ import (
 
 	"github.com/google/uuid"
 
+	"archive/tar"
+	"bytes"
 	"github.com/muthuishere/wfnexus/apps/api/internal/model"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
+	"io"
 )
 
 // followCallHead decides a call's later step from the call's first step: a
@@ -61,6 +64,51 @@ func (e *Engine) followCallHead(ctx context.Context, runID uuid.UUID, step *work
 	return false, nil
 }
 
+// callPrint is dirPrint, for an organization's call directory read through
+// the run's uid (the server cannot open it, stepuid.go). A directory that
+// cannot be read prints as a value no other state has, so a gate never
+// passes on an empty read.
+func (e *Engine) callPrint(dir string) string {
+	if orgDirOf(dir) == "" {
+		return dirPrint(dir)
+	}
+	org, err := e.orgExecFor(dir)
+	if err != nil {
+		return "unreadable:" + uuid.NewString()
+	}
+	b, err := org.asStepOut(context.Background(), dir, nil, 64<<20, "/bin/busybox", "tar", "-c", "-f", "-", ".")
+	if err != nil {
+		return "unreadable:" + uuid.NewString()
+	}
+	type ent struct {
+		name string
+		body []byte
+	}
+	var ents []ent
+	tr := tar.NewReader(bytes.NewReader(b))
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			break
+		}
+		if h.Typeflag == tar.TypeDir {
+			continue
+		}
+		body, _ := io.ReadAll(tr)
+		if h.Typeflag == tar.TypeSymlink {
+			body = []byte("symlink:" + h.Linkname)
+		}
+		ents = append(ents, ent{strings.TrimPrefix(filepath.Clean(h.Name), "./"), body})
+	}
+	sort.Slice(ents, func(i, j int) bool { return ents[i].name < ents[j].name })
+	h := sha256.New()
+	for _, en := range ents {
+		fmt.Fprintf(h, "%d:%s%d:", len(en.name), en.name, len(en.body))
+		h.Write(en.body)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // dirPrint is a fingerprint of every file in a call directory: names and
 // contents, in name order.
 func dirPrint(dir string) string {
@@ -102,7 +150,7 @@ func (e *Engine) checkCallFiles(runID uuid.UUID, step *workflow.Step, dir string
 	if !ok {
 		return fmt.Errorf("step %s: the record of what its call's earlier steps wrote is gone (the server restarted?); run the call again — nothing was written", step.ID)
 	}
-	if got := dirPrint(dir); got != want.(string) {
+	if got := e.callPrint(dir); got != want.(string) {
 		return fmt.Errorf("step %s: the call's files changed after it was approved (something wrote to them between its steps); nothing was written", step.ID)
 	}
 	return nil
@@ -112,7 +160,7 @@ func (e *Engine) checkCallFiles(runID uuid.UUID, step *workflow.Step, dir string
 // write steps ran, for the next step to compare.
 func (e *Engine) recordCallFiles(runID uuid.UUID, step *workflow.Step, dir string) {
 	if step.WriteEffect {
-		e.callFiles.Store(callFilesKey(runID, dir), dirPrint(dir))
+		e.callFiles.Store(callFilesKey(runID, dir), e.callPrint(dir))
 	}
 }
 

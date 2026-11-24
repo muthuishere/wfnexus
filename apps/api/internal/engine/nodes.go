@@ -13,7 +13,6 @@ import (
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/model"
 	"github.com/muthuishere/wfnexus/apps/api/internal/shell"
-	"github.com/muthuishere/wfnexus/apps/api/internal/stepexec"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
 )
 
@@ -93,44 +92,31 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 		return nil, fmt.Errorf("step %s: %w", step.ID, err)
 	}
 	var org *orgExec
-	runDir, shareDir := "", ""
+	runDir := ""
 	if keys.isolated {
-		if org, err = e.orgExec(); err != nil {
+		if org, err = e.orgExecFor(data.WorkDir); err != nil {
 			return nil, fmt.Errorf("step %s: %w", step.ID, err)
 		}
-		if runDir = orgDirOf(data.WorkDir); runDir == "" {
-			return nil, fmt.Errorf("step %s: an organization's step runs only in its own run directory under %s", step.ID, stepexec.StepRoot)
-		}
-		if shareDir, err = e.orgShareDir(runID); err != nil {
-			return nil, fmt.Errorf("step %s: %w", step.ID, err)
-		}
+		runDir = orgDirOf(data.WorkDir)
 	}
 	dataDir := ""
-	var script string
-	var dataEnv []string
-	switch {
-	case len(rt.Data) > 0 && shareDir != "":
-		// Written while the directory is still the server's alone, then
-		// opened to the step user for reading (stepuid.go, shareTemp).
-		dataDir, err = shareTemp(shareDir, "data-", 0o640, func(d string) error {
-			var ferr error
-			script, dataEnv, ferr = rt.For(sh.Name, d)
-			return ferr
-		})
-		if err != nil {
-			return nil, fmt.Errorf("step %s: %w", step.ID, err)
-		}
-		defer os.RemoveAll(dataDir)
-	case len(rt.Data) > 0:
+	if len(rt.Data) > 0 {
 		if dataDir, err = os.MkdirTemp("", "wfx-data-"); err != nil {
 			return nil, fmt.Errorf("step %s: %w", step.ID, err)
 		}
 		defer os.RemoveAll(dataDir)
-		fallthrough
-	default:
-		if script, dataEnv, err = rt.For(sh.Name, dataDir); err != nil {
-			return nil, fmt.Errorf("step %s: %w", step.ID, err)
+	}
+	script, dataEnv, err := rt.For(sh.Name, dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("step %s: %w", step.ID, err)
+	}
+	if org != nil && dataDir != "" {
+		// Handed to the run's uid in its own run directory (stepuid.go).
+		var drop func()
+		if dataEnv, drop, err = org.orgData(ctx, runDir, dataDir, dataEnv); err != nil {
+			return nil, fmt.Errorf("step %s: data files: %w", step.ID, err)
 		}
+		defer drop()
 	}
 	argv := sh.Command(script)
 	cwd := data.WorkDir
@@ -180,7 +166,12 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 		stepEnv = append(stepEnv, "WFX_MODULE_PROFILE="+prof)
 	}
 	// The step's story files (story.go): summary, outcome, state.
-	story, err := newStoryFiles(shareDir)
+	var story *storyFiles
+	if org != nil {
+		story, err = org.orgStory(ctx, runDir)
+	} else {
+		story, err = newStoryFiles()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("step %s: story files: %w", step.ID, err)
 	}

@@ -1,12 +1,15 @@
 package engine
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"sort"
 	"sync"
+
+	"github.com/google/uuid"
 )
 
 // THE MOCK PROVIDER — running a workflow for real, with no model.
@@ -36,10 +39,16 @@ import (
 // mockServer is the in-process endpoint a `mock` provider points at. One per
 // engine, started on first use and never reachable from outside the machine.
 type mockServer struct {
-	once sync.Once
-	url  string
-	err  error
+	once  sync.Once
+	url   string
+	err   error
+	token string
 }
+
+// Token is the bearer the endpoint requires: a loopback port is reachable
+// by every process on the machine, an organization's steps included, so it
+// answers only the engine that started it (hosted #42).
+func (m *mockServer) Token() string { return m.token }
 
 // URL starts the endpoint if it is not running and returns its base URL. It
 // listens on 127.0.0.1 with an ephemeral port: this is not a service, it is a
@@ -51,7 +60,15 @@ func (m *mockServer) URL() (string, error) {
 			m.err = fmt.Errorf("mock provider: %w", err)
 			return
 		}
-		srv := &http.Server{Handler: http.HandlerFunc(mockHandle)}
+		m.token = uuid.NewString()
+		want := "Bearer " + m.token
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(want)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			mockHandle(w, r)
+		})}
 		go func() { _ = srv.Serve(ln) }()
 		m.url = "http://" + ln.Addr().String()
 	})

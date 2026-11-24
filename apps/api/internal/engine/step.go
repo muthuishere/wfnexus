@@ -425,8 +425,14 @@ func (e *Engine) buildToolkit(ctx context.Context, label string, skillNames, too
 	// tools are confined to the workspace by canonical path (stepuid.go).
 	// Without that shell an organization's toolkit is not built at all.
 	if sh, ok := orgShellFrom(ctx); ok {
+		// Only the built-ins that do not touch this machine's files from
+		// inside the server stay; `bash` (run as the run's uid) is how an
+		// organization's agent reads and writes its workspace (hosted #42).
+		builtins = withholdServerFileTools(builtins)
 		builtins.Shell = sh.argv
-		builtins.BaseDir = sh.base
+		// the server's own cwd for the helper; the helper enters the
+		// workspace itself (hooks put any other directory in the command)
+		builtins.BaseDir = "/"
 		builtins.ConfineToBaseDir = true
 		// longer than the helper's own kill (killAfter), so a cancelled
 		// command's whole tree is killed and reaped by the helper
@@ -512,7 +518,29 @@ func (e *Engine) hooks(ctx context.Context, runID uuid.UUID, stepID, workdir str
 		},
 		BeforeTool: func(_ context.Context, ev tn.BeforeToolEvent) (*tn.ToolOverride, error) {
 			var ov *tn.ToolOverride
-			if ev.Name == "bash" && (workdir != "" || envPrefix != "") {
+			if _, org := orgShellFrom(ctx); org && ev.Name == "bash" && workdir != "" {
+				// An organization's bash: the helper starts it in the
+				// workspace as the run's uid; a call that names another
+				// directory moves there INSIDE the command, so the server
+				// never enters the run directory (stepuid.go).
+				args := map[string]any{}
+				for k, v := range ev.Args {
+					args[k] = v
+				}
+				target := workdir
+				if wd, _ := args["workdir"].(string); wd != "" {
+					target = wd
+					if !filepath.IsAbs(wd) {
+						target = filepath.Join(workdir, wd)
+					}
+				}
+				delete(args, "workdir")
+				if cmd, _ := args["command"].(string); cmd != "" {
+					args["command"] = "cd -- " + workflow.ShellQuote(target) + " && " + cmd
+				}
+				ov = &tn.ToolOverride{Args: args}
+				ev.Args = args
+			} else if ev.Name == "bash" && (workdir != "" || envPrefix != "") {
 				args := map[string]any{}
 				for k, v := range ev.Args {
 					args[k] = v

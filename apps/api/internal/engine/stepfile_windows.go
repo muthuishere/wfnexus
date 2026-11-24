@@ -44,4 +44,6 @@ func openNoFollow(p string) (*os.File, error) {
 // organization's step is refused.
 func stepUserCanReach(string, int, int) bool { return true }
 
-func checkShareRoot() error { return errors.New("no step user on Windows") }
+func ownerOf(string) (int, error) { return 0, errors.New("no run uids on Windows") }
+
+func uidHasProcesses(int) bool { return true }

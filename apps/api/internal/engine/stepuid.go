@@ -4,18 +4,23 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	tn "github.com/muthuishere/toolnexus/golang"
 	"github.com/muthuishere/wfnexus/agentadapter"
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/stepexec"
@@ -52,6 +57,9 @@ type orgExec struct {
 	// envDir is the server's own (0700, under /data) and never reachable by
 	// the step user: the env files live there.
 	envDir string
+	// uid is the run's own uid (stepexec.UIDMin..UIDMax); 0 until the
+	// launcher is bound to a run (orgExecFor), and the helper refuses 0.
+	uid int
 }
 
 // orgExec returns the launcher for an organization's step, or the refusal
@@ -77,16 +85,62 @@ func (e *Engine) orgExec() (*orgExec, error) {
 		private = append(private, db)
 	}
 	for _, p := range private {
-		if p != "" && stepUserCanReach(p, stepexec.StepUID, stepexec.StepGID) {
+		// Any run uid is "other" to these paths: one stands for all.
+		if p != "" && stepUserCanReach(p, stepexec.UIDMin, stepexec.UIDMin) {
 			return nil, fmt.Errorf("%s is readable by the step user; make its directory private to the server (chmod 0700 /data) before an organization's steps can run", p)
 		}
 	}
-	// The share root must be the server's and closed to writes by anyone
-	// else (stepexec.ShareRoot).
-	if err := checkShareRoot(); err != nil {
-		return nil, err
+	// The step root must be root's and writable by nobody else, or a run
+	// could swap a run directory (its own or another's) for a link.
+	if fi, err := os.Lstat(stepexec.StepRoot); err != nil || !fi.IsDir() || fi.Mode().Perm()&0o022 != 0 {
+		return nil, fmt.Errorf("%s must be a directory writable by root only", stepexec.StepRoot)
+	} else if uid, err := ownerOf(stepexec.StepRoot); err != nil || uid != 0 {
+		return nil, fmt.Errorf("%s must be root's", stepexec.StepRoot)
+	}
+	// Bound to loopback the API asks no one for credentials (api.isLoopback:
+	// the machine is the trust boundary). With organizations' steps on the
+	// machine it is not, so that combination is refused.
+	if loopbackAddr(e.cfg.Addr) {
+		return nil, fmt.Errorf("the API is bound to loopback (%s) and so asks no credentials, which an organization's step on this machine could use; bind it to a routable address (e.g. :8090) to run organizations' steps", e.cfg.Addr)
 	}
 	return &orgExec{envDir: dir}, nil
+}
+
+// loopbackAddr is api.isLoopback: a bind address reachable only from this
+// machine. ":8090" binds every interface and is not.
+func loopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// orgExecFor is the launcher bound to the run a path belongs to: the run is
+// read off the path (as given, or through the server's link into the step
+// root) and its uid off the run directory's owner — the run directory is
+// the record of the run's uid, so a resumed run gets the same one.
+func (e *Engine) orgExecFor(path string) (*orgExec, error) {
+	o, err := e.orgExec()
+	if err != nil {
+		return nil, err
+	}
+	runDir := orgDirOf(path)
+	if runDir == "" {
+		return nil, fmt.Errorf("an organization's step runs only in its own run directory under %s", stepexec.StepRoot)
+	}
+	if o.uid, err = runUID(runDir); err != nil {
+		return nil, err
+	}
+	return o, nil
 }
 
 // absProgram makes argv[0] an absolute path, resolved on the server's PATH:
@@ -121,12 +175,12 @@ func (o *orgExec) wrap(workdir string, argv, env []string) ([]string, func(), er
 			return nil, nil, fmt.Errorf("step env file: %w", err)
 		}
 	}
-	return stepexec.Wrap(stepHelper, envFile, workdir, argv), drop, nil
+	return stepexec.Wrap(stepHelper, o.uid, envFile, workdir, argv), drop, nil
 }
 
 // command is exec.CommandContext for argv as the step user. Cancelling ctx
 // sends the helper SIGTERM, which it relays to the step's whole process
-// group (the server may not signal a 10002 process itself); WaitDelay then
+// group (the server may not signal a run uid's process itself); WaitDelay then
 // kills the helper, and the step goes with it (parent-death signal).
 func (o *orgExec) command(ctx context.Context, workdir string, argv, env []string) (*exec.Cmd, func(), error) {
 	full, drop, err := o.wrap(workdir, argv, env)
@@ -134,7 +188,9 @@ func (o *orgExec) command(ctx context.Context, workdir string, argv, env []strin
 		return nil, nil, err
 	}
 	c := exec.CommandContext(ctx, full[0], full[1:]...)
-	c.Dir = workdir
+	// The helper enters the work dir itself (as the run's uid); the server
+	// may not be able to.
+	c.Dir = "/"
 	c.Env = []string{} // the helper reads nothing from its own environment
 	c.Cancel = func() error { return c.Process.Signal(syscall.SIGTERM) }
 	c.WaitDelay = 10 * time.Second
@@ -177,7 +233,11 @@ func (e *Engine) orgRunDir(ctx context.Context, runID uuid.UUID) (string, error)
 		return "", err
 	}
 	real := filepath.Join(stepexec.StepRoot, runID.String())
-	out, err := exec.CommandContext(ctx, stepHelper, "--init", runID.String()).CombinedOutput()
+	uid, err := e.allocRunUID(runID)
+	if err != nil {
+		return "", err
+	}
+	out, err := exec.CommandContext(ctx, stepHelper, "--uid", strconv.Itoa(uid), "--init", runID.String()).CombinedOutput()
 	if err != nil {
 		if r := helperRefusal(err); r != nil {
 			return "", fmt.Errorf("run directory: %w", r)
@@ -206,61 +266,138 @@ func (e *Engine) orgRunDir(ctx context.Context, runID uuid.UUID) (string, error)
 	return real, nil
 }
 
-// orgDirOf is the run directory (StepRoot/<run>) a path under StepRoot
-// belongs to, or "".
+// orgDirOf is the run directory (StepRoot/<run>) a path belongs to, read
+// off the path as given or through a link along it into the step root —
+// never by resolving inside the run directory, which is 0700 to its uid.
+// "" when the path is not an organization's.
 func orgDirOf(p string) string {
-	real, err := filepath.EvalSymlinks(p)
-	if err != nil {
+	if p == "" {
 		return ""
 	}
-	rel, err := filepath.Rel(stepexec.StepRoot, real)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		return ""
+	in := func(q string) string {
+		q = filepath.Clean(q)
+		rel, err := filepath.Rel(stepexec.StepRoot, q)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
+			return ""
+		}
+		name := strings.SplitN(rel, string(filepath.Separator), 2)[0]
+		if !stepexec.ValidRunName(name) {
+			return ""
+		}
+		return filepath.Join(stepexec.StepRoot, name)
 	}
-	return filepath.Join(stepexec.StepRoot, strings.SplitN(rel, string(filepath.Separator), 2)[0])
-}
-
-// orgShareDir is the server's own directory for one organization run under
-// stepexec.ShareRoot (2750, group wfxstep): the step user may read in it,
-// never create or rename.
-func (e *Engine) orgShareDir(runID uuid.UUID) (string, error) {
-	dir := filepath.Join(stepexec.ShareRoot, runID.String())
-	if err := os.Mkdir(dir, 0o750); err != nil && !os.IsExist(err) {
-		return "", err
+	if d := in(p); d != "" {
+		return d
 	}
-	fi, err := os.Lstat(dir)
-	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("%s is not a directory of the server's", dir)
-	}
-	return dir, os.Chmod(dir, os.ModeSetgid|0o750)
-}
-
-// shareTemp makes a fresh directory in a share dir, PRIVATE until fill has
-// put its files in it; then the files get fileMode and the directory 2750.
-// Nothing is ever written where the step user could have put something
-// first.
-func shareTemp(shareDir, pattern string, fileMode os.FileMode, fill func(dir string) error) (string, error) {
-	dir, err := os.MkdirTemp(shareDir, pattern)
-	if err != nil {
-		return "", err
-	}
-	fail := func(err error) (string, error) { os.RemoveAll(dir); return "", err }
-	if err := fill(dir); err != nil {
-		return fail(err)
-	}
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return fail(err)
-	}
-	for _, ent := range ents {
-		if err := os.Chmod(filepath.Join(dir, ent.Name()), fileMode); err != nil {
-			return fail(err)
+	for q := filepath.Clean(p); q != filepath.Dir(q); q = filepath.Dir(q) {
+		if fi, err := os.Lstat(q); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if t, err := os.Readlink(q); err == nil {
+				if d := in(t); d != "" {
+					return d
+				}
+			}
+			return ""
 		}
 	}
-	if err := os.Chmod(dir, os.ModeSetgid|0o750); err != nil {
-		return fail(err)
+	return ""
+}
+
+// runUID is the uid a run directory belongs to (the step root is 0711, so
+// its entries can be stat'ed), which must be a run uid.
+func runUID(runDir string) (int, error) {
+	uid, err := ownerOf(runDir)
+	if err != nil {
+		return 0, fmt.Errorf("run directory %s: %w", runDir, err)
 	}
-	return dir, nil
+	if !stepexec.ValidUID(uid) {
+		return 0, fmt.Errorf("run directory %s is not a run's (uid %d)", runDir, uid)
+	}
+	return uid, nil
+}
+
+// allocRunUID is the run's uid: the one its directory already has (a
+// resumed run), else a free one from the range — not held by another live
+// run of this server (.step-uids in the work dir, which survives a restart)
+// and with no process of it left running.
+func (e *Engine) allocRunUID(runID uuid.UUID) (int, error) {
+	if uid, err := ownerOf(filepath.Join(stepexec.StepRoot, runID.String())); err == nil {
+		if !stepexec.ValidUID(uid) {
+			return 0, fmt.Errorf("run directory of %s is not a run's (uid %d)", runID, uid)
+		}
+		return uid, e.recordRunUID(runID, uid)
+	}
+	e.uidMu.Lock()
+	defer e.uidMu.Unlock()
+	table := e.loadRunUIDs()
+	if uid, ok := table[runID.String()]; ok && stepexec.ValidUID(uid) {
+		return uid, nil
+	}
+	used := map[int]bool{}
+	for _, u := range table {
+		used[u] = true
+	}
+	span := stepexec.UIDMax - stepexec.UIDMin + 1
+	h := fnv.New32a()
+	h.Write(runID[:])
+	start := int(h.Sum32() % uint32(span))
+	for i := 0; i < span; i++ {
+		uid := stepexec.UIDMin + (start+i)%span
+		if used[uid] || uidHasProcesses(uid) {
+			continue
+		}
+		table[runID.String()] = uid
+		return uid, e.saveRunUIDs(table)
+	}
+	return 0, errors.New("no free run uid: every uid of the range is held by a live run")
+}
+
+func (e *Engine) runUIDsPath() string { return filepath.Join(e.cfg.WorkDir, ".step-uids.json") }
+
+func (e *Engine) loadRunUIDs() map[string]int {
+	table := map[string]int{}
+	if b, err := os.ReadFile(e.runUIDsPath()); err == nil {
+		_ = json.Unmarshal(b, &table)
+	}
+	return table
+}
+
+func (e *Engine) saveRunUIDs(table map[string]int) error {
+	b, _ := json.Marshal(table)
+	if err := os.MkdirAll(e.cfg.WorkDir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(e.cfg.WorkDir, ".step-uids-*")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	tmp.Close()
+	return os.Rename(tmp.Name(), e.runUIDsPath())
+}
+
+func (e *Engine) recordRunUID(runID uuid.UUID, uid int) error {
+	e.uidMu.Lock()
+	defer e.uidMu.Unlock()
+	table := e.loadRunUIDs()
+	if table[runID.String()] == uid {
+		return nil
+	}
+	table[runID.String()] = uid
+	return e.saveRunUIDs(table)
+}
+
+func (e *Engine) releaseRunUID(name string) {
+	e.uidMu.Lock()
+	defer e.uidMu.Unlock()
+	table := e.loadRunUIDs()
+	if _, ok := table[name]; ok {
+		delete(table, name)
+		_ = e.saveRunUIDs(table)
+	}
 }
 
 // orgPath says whether dir is, or reaches through a link into, the step
@@ -298,8 +435,10 @@ func orgPath(dir string) bool {
 func gitAt(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	if orgPath(dir) {
 		// The helper resolves dir itself and refuses one outside the step
-		// root: never the server's git.
-		argv := stepexec.Wrap(stepHelper, "", filepath.Clean(dir), append([]string{"/usr/bin/git"}, args...))
+		// root: never the server's git. A run whose uid cannot be read gets
+		// uid 0, which the helper refuses.
+		uid, _ := runUID(orgDirOf(dir))
+		argv := stepexec.Wrap(stepHelper, uid, "", filepath.Clean(dir), append([]string{"/usr/bin/git"}, args...))
 		c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		c.Env = []string{}
 		return c
@@ -347,16 +486,17 @@ func (o *orgExec) asStep(ctx context.Context, dir string, stdin io.Reader, argv 
 //   - repo_url: the step user clones it, with no credential of the server's.
 //   - neither: an empty directory, made by the step user.
 func (e *Engine) prepareOrgWorkspace(ctx context.Context, runID uuid.UUID, input map[string]any) (string, error) {
-	org, err := e.orgExec()
-	if err != nil {
-		return "", err
-	}
 	runDir, err := e.orgRunDir(ctx, runID)
 	if err != nil {
 		return "", err
 	}
+	org, err := e.orgExecFor(runDir)
+	if err != nil {
+		return "", err
+	}
 	dir := filepath.Join(runDir, "repo")
-	if fi, err := os.Lstat(dir); err == nil && fi.IsDir() {
+	// the run directory is 0700 to the run's uid: asked through it
+	if _, err := org.asStep(ctx, runDir, nil, "/bin/sh", "-c", `test -d repo`); err == nil {
 		return dir, nil // resumed: the run's own checkout
 	}
 	if p, _ := input["repo_path"].(string); p != "" {
@@ -402,6 +542,9 @@ func (e *Engine) prepareOrgWorkspace(ctx context.Context, runID uuid.UUID, input
 			return "", err
 		}
 		e.emit(ctx, runID, "", "log", map[string]any{"text": "checkout " + dir + " from " + base + " (as the step user)"})
+		if err := org.openWorkspace(ctx, runDir); err != nil {
+			return "", err
+		}
 		return dir, e.restoreOrNote(ctx, runID, dir)
 	}
 	if url, _ := input["repo_url"].(string); url != "" {
@@ -419,9 +562,15 @@ func (e *Engine) prepareOrgWorkspace(ctx context.Context, runID uuid.UUID, input
 				e.emit(ctx, runID, "", "log", map[string]any{"text": fmt.Sprintf("restore: base %s not in the clone (%v): %s", base, err, bytes.TrimSpace(out))})
 			}
 		}
+		if err := org.openWorkspace(ctx, runDir); err != nil {
+			return "", err
+		}
 		return dir, e.restoreOrNote(ctx, runID, dir)
 	}
 	if _, err := org.asStep(ctx, runDir, nil, "/bin/sh", "-c", "mkdir repo"); err != nil {
+		return "", err
+	}
+	if err := org.openWorkspace(ctx, runDir); err != nil {
 		return "", err
 	}
 	return dir, e.restoreOrNote(ctx, runID, dir)
@@ -432,7 +581,7 @@ func (e *Engine) prepareOrgWorkspace(ctx context.Context, runID uuid.UUID, input
 // server, a symlink the step left in the artifact would be a way to write
 // anywhere the server can.
 func (e *Engine) restoreOrgArtifact(ctx context.Context, runID uuid.UUID, ws string, m artifactManifest, patch []byte, files map[string]*tar.Header, data map[string][]byte) error {
-	org, err := e.orgExec()
+	org, err := e.orgExecFor(ws)
 	if err != nil {
 		return err
 	}
@@ -455,11 +604,11 @@ func (e *Engine) restoreOrgArtifact(ctx context.Context, runID uuid.UUID, ws str
 }
 
 // removeOrgRunDir removes an organization run's directory, given the
-// server's symlink to it, and the run's share directory. The run directory
-// is removed BY THE STEP USER: the step may have swapped it for a link to
-// /data, and a recursive delete through that link as the server would empty
-// /data. The helper refuses a run directory that is a link, and as the step
-// user a delete can only reach what the step user could delete anyway.
+// server's symlink to it. First every process of the run's uid is killed
+// (whatever the step left behind, wherever it was re-parented); then the
+// run's uid empties the directory, and the helper, as root, removes the
+// now empty directory from the step root (0711 root's: no run can have
+// swapped it). The server itself deletes nothing in it.
 func (e *Engine) removeOrgRunDir(link string) bool {
 	fi, err := os.Lstat(link)
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
@@ -467,12 +616,25 @@ func (e *Engine) removeOrgRunDir(link string) bool {
 	}
 	target, err := os.Readlink(link)
 	if err == nil && filepath.Dir(target) == stepexec.StepRoot && stepexec.ValidRunName(filepath.Base(target)) {
-		if org, err := e.orgExec(); err != nil {
+		name := filepath.Base(target)
+		org, err := e.orgExecFor(target)
+		if err != nil {
 			log.Printf("engine: leaving %s: %v", target, err)
-		} else if out, err := org.asStep(context.Background(), target, nil, "/bin/sh", "-c", `d=$(pwd -P) && cd / && rm -rf -- "$d"`); err != nil {
-			log.Printf("engine: removing %s: %v %s", target, err, bytes.TrimSpace(out))
+		} else {
+			ctx := context.Background()
+			uid := strconv.Itoa(org.uid)
+			if out, err := exec.CommandContext(ctx, stepHelper, "--uid", uid, "--kill").CombinedOutput(); err != nil {
+				log.Printf("engine: killing run uid %s: %v %s", uid, err, bytes.TrimSpace(out))
+			}
+			if out, err := org.asStep(ctx, target, nil, "/bin/sh", "-c",
+				`for f in ./* ./.[!.]* ./..?*; do if [ -e "$f" ] || [ -L "$f" ]; then rm -rf -- "$f"; fi; done`); err != nil {
+				log.Printf("engine: emptying %s: %v %s", target, err, bytes.TrimSpace(out))
+			}
+			if out, err := exec.CommandContext(ctx, stepHelper, "--uid", uid, "--rmdir", name).CombinedOutput(); err != nil {
+				log.Printf("engine: removing %s: %v %s", target, err, bytes.TrimSpace(out))
+			}
 		}
-		_ = os.RemoveAll(filepath.Join(stepexec.ShareRoot, filepath.Base(target)))
+		e.releaseRunUID(name)
 	}
 	_ = os.Remove(link)
 	return true
@@ -516,22 +678,64 @@ func (o *orgExec) untar(ctx context.Context, dir string, entries []tarEntry) err
 // orgCallDir makes a module call's directory, calls/<key> in the run
 // directory, as the step user, and checks it is still inside the run.
 func (o *orgExec) orgCallDir(ctx context.Context, runDir, callDir string) error {
-	rel, err := filepath.Rel(runDir, callDir)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		// callDir is under WorkDir/<run>, the symlink: compare resolved
-		real, rerr := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(callDir)))
-		if rerr != nil || real != runDir {
-			return fmt.Errorf("call directory %s is not in the run directory", callDir)
-		}
-		rel = filepath.Join("calls", filepath.Base(callDir))
-	}
-	if _, err := o.asStep(ctx, runDir, nil, "/bin/sh", "-c", `mkdir -p -- "$0"`, rel); err != nil {
-		return err
-	}
 	if orgDirOf(callDir) != runDir {
-		return fmt.Errorf("call directory %s left the run directory", callDir)
+		return fmt.Errorf("call directory %s is not in the run directory", callDir)
 	}
-	return nil
+	rel := filepath.Join("calls", filepath.Base(callDir))
+	_, err := o.asStep(ctx, runDir, nil, "/bin/sh", "-c", `mkdir -p -- "$0"`, rel)
+	return err
+}
+
+// orgStory makes a step's story files in the run directory, as the run's
+// uid, and reads them back through it: the server never opens them.
+func (o *orgExec) orgStory(ctx context.Context, runDir string) (*storyFiles, error) {
+	name := ".wfx/story-" + uuid.NewString()
+	if _, err := o.asStep(ctx, runDir, nil, "/bin/sh", "-c",
+		`mkdir -p -- "$0" && : > "$0/summary.md" && : > "$0/outcome" && : > "$0/state.json"`, name); err != nil {
+		return nil, fmt.Errorf("story files: %w", err)
+	}
+	f := storyAt(filepath.Join(runDir, name))
+	f.read = func(p string) ([]byte, bool) {
+		b, err := o.asStepOut(context.WithoutCancel(ctx), runDir, nil, maxStoryRead, "/bin/sh", "-c", `exec cat -- "$0"`, p)
+		return b, err == nil
+	}
+	f.drop = func() {
+		_, _ = o.asStep(context.WithoutCancel(ctx), runDir, nil, "/bin/sh", "-c", `rm -rf -- "$0"`, name)
+	}
+	return f, nil
+}
+
+// orgData puts a run: step's data files (rt.For wrote them in a private dir
+// of the server's) into the run directory, as the run's uid, and returns the
+// env with their paths moved there and the function that removes them.
+func (o *orgExec) orgData(ctx context.Context, runDir, local string, env []string) ([]string, func(), error) {
+	name := ".wfx/data-" + uuid.NewString()
+	ents, err := os.ReadDir(local)
+	if err != nil {
+		return nil, nil, err
+	}
+	entries := []tarEntry{{hdr: tar.Header{Typeflag: tar.TypeDir, Mode: 0o700, ModTime: time.Now()}, name: name + "/"}}
+	for _, ent := range ents {
+		b, err := os.ReadFile(filepath.Join(local, ent.Name()))
+		if err != nil {
+			return nil, nil, err
+		}
+		entries = append(entries, tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Mode: 0o600, ModTime: time.Now()}, name: name + "/" + ent.Name(), body: b})
+	}
+	if _, err := o.asStep(ctx, runDir, nil, "/bin/sh", "-c", `mkdir -p .wfx`); err != nil {
+		return nil, nil, err
+	}
+	if err := o.untar(ctx, runDir, entries); err != nil {
+		return nil, nil, err
+	}
+	moved := make([]string, len(env))
+	for i, kv := range env {
+		moved[i] = strings.Replace(kv, "="+local+string(filepath.Separator), "="+filepath.Join(runDir, name)+string(filepath.Separator), 1)
+	}
+	drop := func() {
+		_, _ = o.asStep(context.WithoutCancel(ctx), runDir, nil, "/bin/sh", "-c", `rm -rf -- "$0"`, name)
+	}
+	return moved, drop, nil
 }
 
 // orgShellKey carries the agent `bash` tool's shell for an organization's
@@ -598,19 +802,19 @@ func (o *orgExec) wrapACP(cfg *agentadapter.ACP, workdir string) (func(), error)
 // the helper with the step's whole environment, starting in the directory
 // the tool sets per call ("."), then /bin/sh -c.
 func (e *Engine) orgBashShell(workdir string, env map[string]string, keys providerKeys) (orgShell, func(), error) {
-	org, err := e.orgExec()
+	org, err := e.orgExecFor(workdir)
 	if err != nil {
 		return orgShell{}, nil, err
-	}
-	if orgDirOf(workdir) == "" {
-		return orgShell{}, nil, fmt.Errorf("an organization's step runs only in its own run directory under %s", stepexec.StepRoot)
 	}
 	resolved, err := resolveStepEnv(env, true)
 	if err != nil {
 		return orgShell{}, nil, err
 	}
 	full := append(append(orgBaseEnv(workdir), resolved...), e.isolationEnv(keys)...)
-	argv, drop, err := org.wrap(".", []string{"/bin/sh", "-c"}, full)
+	// The helper starts in the workspace; the hooks move a call that names
+	// another directory there with a `cd` inside the command (step.go), so
+	// the server never has to enter the run directory itself.
+	argv, drop, err := org.wrap(workdir, []string{"/bin/sh", "-c"}, full)
 	if err != nil {
 		return orgShell{}, nil, err
 	}
@@ -640,7 +844,7 @@ func (e *Engine) stageOrgFiles(ctx context.Context, runID uuid.UUID, def *workfl
 		if err := workflow.CheckFiles("workflow files", def.Files, nil); err != nil {
 			return err
 		}
-		org, err := e.orgExec()
+		org, err := e.orgExecFor(workdir)
 		if err != nil {
 			return err
 		}
@@ -707,9 +911,19 @@ func (o *orgExec) asStepOut(ctx context.Context, dir string, stdin io.Reader, ma
 // USER and handed to the server as a private copy: whatever the step swaps
 // the path for, the bytes are only what the step user could read.
 func (e *Engine) orgCopyOut(ctx context.Context, workdir, path string) (string, func(), error) {
-	org, err := e.orgExec()
+	org, err := e.orgExecFor(workdir)
 	if err != nil {
 		return "", nil, err
+	}
+	// Inside the workspace by its spelling: the server cannot resolve
+	// anything in the run directory (0700 to the run's uid), and what the
+	// run's uid reads through a link is only what it could read anyway.
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(workdir, path)
+	}
+	path = filepath.Clean(path)
+	if rel, err := filepath.Rel(filepath.Clean(workdir), path); err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", nil, fmt.Errorf("attachment %q is outside the run's workspace; refused", path)
 	}
 	b, err := org.asStepOut(ctx, workdir, nil, maxCopyOut, "/bin/sh", "-c", `exec cat -- "$0"`, path)
 	if err != nil {
@@ -732,7 +946,7 @@ func (e *Engine) orgCopyOut(ctx context.Context, workdir, path string) (string, 
 // BY THE STEP USER (busybox tar, links stored as links), read back as tar
 // entries: the server never opens a workspace file by path.
 func (e *Engine) orgTarOut(ctx context.Context, ws string, rels []string) (*tar.Reader, error) {
-	org, err := e.orgExec()
+	org, err := e.orgExecFor(ws)
 	if err != nil {
 		return nil, err
 	}
@@ -745,4 +959,55 @@ func (e *Engine) orgTarOut(ctx context.Context, ws string, rels []string) (*tar.
 		return nil, fmt.Errorf("archive: %w", err)
 	}
 	return tar.NewReader(bytes.NewReader(b)), nil
+}
+
+// orgListFiles is walkFiles for an organization's workspace, listed by the
+// run's uid: every non-directory, .git and node_modules left out.
+func (e *Engine) orgListFiles(ctx context.Context, ws string) []string {
+	org, err := e.orgExecFor(ws)
+	if err != nil {
+		return nil
+	}
+	b, err := org.asStepOut(ctx, ws, nil, 16<<20, "/bin/busybox", "find", ".", "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "!", "-type", "d", "-print0")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(string(b), "\x00") {
+		if p = strings.TrimPrefix(p, "./"); p != "" && p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// orgBuiltins are the toolnexus built-ins an organization's agent may have.
+// Every other one — read, write, edit, apply_patch, grep, glob, and any
+// built-in added later — would act on this machine's files from inside the
+// server, as the server, so it is withheld: an allowlist, not a denylist.
+var orgBuiltins = map[string]bool{"bash": true, "webfetch": true, "question": true, "todowrite": true}
+
+// withholdServerFileTools switches off every built-in not in orgBuiltins.
+func withholdServerFileTools(c tn.BuiltinsConfig) tn.BuiltinsConfig {
+	tools := map[string]bool{}
+	for _, t := range tn.CreateBuiltinTools() {
+		on := c.Tools == nil || c.Tools[t.Name]
+		if c.Enabled != nil && !*c.Enabled {
+			on = false
+		}
+		tools[t.Name] = on && orgBuiltins[t.Name]
+	}
+	c.Tools = tools
+	c.NotebookEdit = false
+	c.Background = nil
+	return c
+}
+
+// openWorkspace makes the workspace root enterable, not readable, by others
+// (0711): the server must be able to start a process in it (an ACP agent's
+// working directory). Nothing in it is readable by anyone but the run: the
+// run's umask is 077, and its other directories stay 0700.
+func (o *orgExec) openWorkspace(ctx context.Context, runDir string) error {
+	_, err := o.asStep(ctx, runDir, nil, "/bin/sh", "-c", "chmod 711 repo")
+	return err
 }
