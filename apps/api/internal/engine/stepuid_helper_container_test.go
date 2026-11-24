@@ -270,7 +270,9 @@ func TestStepUIDAgentCLIAndBashToolRunAsTheStepUser(t *testing.T) {
 	if bash == nil || read == nil {
 		t.Fatal("no bash/read tool")
 	}
-	res, err := bash.Execute(map[string]any{"command": probe, "workdir": wd}, nil)
+	// the helper here inherits the server's whole environment (toolnexus
+	// sets none): its /proc entry must be closed to the step too
+	res, err := bash.Execute(map[string]any{"command": probe + "; cat /proc/$PPID/environ 2>&1 | tr '\\0' '\\n'", "workdir": wd}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,5 +285,34 @@ func TestStepUIDAgentCLIAndBashToolRunAsTheStepUser(t *testing.T) {
 	res, _ = read.Execute(map[string]any{"path": filepath.Join(wd, "key")}, nil)
 	if strings.Contains(res.Output, h.planted) {
 		t.Errorf("the read tool followed a step's symlink to the secrets key")
+	}
+}
+
+// An attachment is read by the step user: a link to the server's secrets
+// yields nothing, a file of the step's yields its bytes.
+func TestStepUIDAttachmentIsReadByTheStepUser(t *testing.T) {
+	h := itHarness(t)
+	wd := itRunDir(t, h)
+	org, err := h.eng.orgExec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := org.asStep(context.Background(), wd, nil, "/bin/sh", "-c", "echo report > r.txt && ln -s "+itSecretKey+" leak.txt"); err != nil {
+		t.Fatal(err)
+	}
+	p, done, err := h.eng.orgCopyOut(context.Background(), wd, filepath.Join(wd, "r.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if b, _ := os.ReadFile(p); string(b) != "report\n" {
+		t.Errorf("copy of the step's file: %q", b)
+	}
+	if p, done, err := h.eng.orgCopyOut(context.Background(), wd, filepath.Join(wd, "leak.txt")); err == nil {
+		b, _ := os.ReadFile(p)
+		done()
+		if strings.Contains(string(b), h.planted) {
+			t.Fatal("an attachment link to the secrets key was read")
+		}
 	}
 }

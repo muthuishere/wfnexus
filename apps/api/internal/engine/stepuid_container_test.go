@@ -236,6 +236,16 @@ func TestStepUIDOrgStepWritesItsWorkDirAndReturnsOutput(t *testing.T) {
 	if so, _ := itStepOut(t, steps["read"]); so != "hello\n" {
 		t.Errorf("the next step did not see the file: %q", so)
 	}
+	// The run's end archives the workspace — packed by the step user.
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if _, err := os.Stat(h.eng.artifactPath(run.ID)); err == nil {
+			break
+		}
+	}
+	_, _, files, data, ok := h.eng.readArtifact(run.ID)
+	if !ok || files["made-by-step.txt"] == nil || string(data["made-by-step.txt"]) != "hello\n" {
+		t.Errorf("the run's artifact lacks the step's file: ok=%v files=%d", ok, len(files))
+	}
 }
 
 // The step may swap its story file for a link to the server's secrets: the
@@ -462,4 +472,24 @@ func TestStepUIDOrgWorkflowCannotMountServerFolders(t *testing.T) {
 	if run.Status != "failed" || !strings.Contains(run.Error, "cannot mount") {
 		t.Errorf("an organization's mount: %s %q", run.Status, run.Error)
 	}
+}
+
+// A hostile step ignores SIGTERM and leaves a setsid'd child that ignores it
+// too: still nothing of it survives the step.
+func TestStepUIDHostileTimedOutStepLeavesNoProcess(t *testing.T) {
+	h := itHarness(t, &workflow.Definition{Name: "hostile", Steps: []workflow.Step{{
+		ID: "a", Run: `trap '' TERM; setsid sh -c 'trap "" TERM; sleep 300' & sleep 300`, TimeoutSec: 2,
+	}}})
+	run, _ := h.runIn(itOrgProject, "hostile", nil)
+	if run.Status == "done" {
+		t.Fatalf("a timed-out step reported done")
+	}
+	var left []string
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+		if left = uidProcesses(10002); len(left) == 0 {
+			return
+		}
+	}
+	ps, _ := exec.Command("ps", "-o", "pid,ppid,pgid,user,args").CombinedOutput()
+	t.Fatalf("processes still running as the step user: %v\n%s", left, ps)
 }
