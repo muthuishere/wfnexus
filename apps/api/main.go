@@ -170,6 +170,14 @@ func main() {
 		return
 	}
 
+	// Supplied first-admin credentials (#37): create the administrator and
+	// exit 0 — a one-off run, before anything here can reach a network.
+	if done, err := bootstrapSupplied(ctx, st); err != nil {
+		log.Fatal(err)
+	} else if done {
+		return
+	}
+
 	// Which artifact store runs is one line of config. A laptop writes files
 	// into a folder and needs nothing running; a deployment writes to a bucket
 	// because artifacts outlive the machine.

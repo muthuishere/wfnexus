@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"regexp"
+	"strings"
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/api"
 	"github.com/muthuishere/wfnexus/apps/api/internal/auth"
@@ -91,4 +93,118 @@ Terminals sign in with `+"`wfx login --url http://%s`"+`, approved from that bro
 
 `, addr, admin.Name, password, addr, addr)
 	return errors.New("refusing to serve: non-loopback bind with no users (an admin has just been created; restart to serve)")
+}
+
+// bootstrapSupplied is the one-off first-admin run (#37): ops runs the server
+// once, with no network, with the credentials supplied, before deploying it.
+// It reads them (and removes them from this process's environment, so no
+// step ever inherits them), creates the administrator on a database with no
+// users, and reports that the process is done — main exits 0 there, before
+// anything that could reach a network (catalog, providers, built-in tools)
+// has started; the next start serves. No credentials: false, nothing done.
+// A database that has users: the credentials are ignored and the server
+// starts as usual.
+func bootstrapSupplied(ctx context.Context, st *store.Store) (bool, error) {
+	creds, err := readBootstrapCredentials()
+	if err != nil || creds == nil {
+		return false, err
+	}
+	return createSuppliedAdmin(ctx, st, creds)
+}
+
+// The supplied first-admin credentials (#37). The password comes from a file
+// (preferred: 0600, on tmpfs) or, failing that, from the environment; the
+// file wins when both are set.
+const (
+	envBootstrapUser         = "WFX_BOOTSTRAP_ADMIN_USER"
+	envBootstrapPasswordFile = "WFX_BOOTSTRAP_ADMIN_PASSWORD_FILE"
+	envBootstrapPassword     = "WFX_BOOTSTRAP_ADMIN_PASSWORD"
+)
+
+type bootstrapCredentials struct {
+	user     string
+	password string
+}
+
+// bootstrapUserName is a legal administrator name: a letter or digit, then
+// letters, digits, dot, dash or underscore, at most 64. No "@": that is how
+// a sign-in through a provider names its accounts ("bob@sso").
+var bootstrapUserName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// readBootstrapCredentials reads the supplied credentials, if any, and
+// removes all three variables from this process's environment. nil when no
+// password was supplied (today's behaviour). Every error names the variable,
+// never the value.
+func readBootstrapCredentials() (*bootstrapCredentials, error) {
+	user := os.Getenv(envBootstrapUser)
+	file, fileSet := os.LookupEnv(envBootstrapPasswordFile)
+	value, valueSet := os.LookupEnv(envBootstrapPassword)
+	for _, k := range []string{envBootstrapUser, envBootstrapPasswordFile, envBootstrapPassword} {
+		_ = os.Unsetenv(k)
+	}
+	if !(fileSet && file != "") && !valueSet {
+		if user != "" {
+			log.Printf("auth: %s is set but no bootstrap password was supplied: ignored", envBootstrapUser)
+		}
+		return nil, nil
+	}
+	password := value
+	if fileSet && file != "" {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("identity: %s cannot be read: %w", envBootstrapPasswordFile, err)
+		}
+		password = strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+	}
+	if password == "" {
+		return nil, fmt.Errorf("identity: the bootstrap admin password supplied is empty")
+	}
+	if user == "" {
+		user = "admin"
+	}
+	if !bootstrapUserName.MatchString(user) {
+		return nil, fmt.Errorf("identity: %s %q is not a legal user name (letters, digits, dot, dash, underscore; at most 64)", envBootstrapUser, user)
+	}
+	return &bootstrapCredentials{user: user, password: password}, nil
+}
+
+// createSuppliedAdmin creates the first administrator from supplied
+// credentials on a database with no users, and reports whether it did. On a
+// database that has users the credentials are ignored, with one line, and no
+// existing password changes. Nothing about the password is ever printed or
+// logged — not the value, not its length.
+func createSuppliedAdmin(ctx context.Context, st *store.Store, c *bootstrapCredentials) (bool, error) {
+	n, err := st.CountUsers(ctx)
+	if err != nil {
+		return false, fmt.Errorf("identity: %w", err)
+	}
+	if n > 0 {
+		log.Printf("auth: bootstrap admin credentials ignored: this install already has users")
+		return false, nil
+	}
+	for name, perms := range api.DefaultRoles() {
+		if err := st.UpsertRole(ctx, name, perms); err != nil {
+			return false, fmt.Errorf("identity: seeding role %s: %w", name, err)
+		}
+	}
+	// The operator's own choice is taken as given: a value under the
+	// password-change policy is accepted (the owner's chosen default may be
+	// shorter), with a warning that says nothing about it.
+	if auth.ValidatePassword(c.password) != nil {
+		log.Printf("auth: WARN bootstrap password below policy (user %s)", c.user)
+	}
+	admin := &store.User{Name: c.user, DisplayName: c.user, Role: api.RoleSuperadmin}
+	if err := st.CreateUser(ctx, admin); err != nil {
+		return false, fmt.Errorf("identity: creating the first admin: %w", err)
+	}
+	hash, err := auth.HashPassword(c.password)
+	if err != nil {
+		return false, fmt.Errorf("identity: hashing the bootstrap password: %w", err)
+	}
+	// No forced change: the operator chose this password.
+	if err := st.SetPassword(ctx, admin.Name, hash, false); err != nil {
+		return false, fmt.Errorf("identity: storing the bootstrap password: %w", err)
+	}
+	log.Printf("auth: admin created from the supplied bootstrap credentials (user %s); restart to serve", c.user)
+	return true, nil
 }
