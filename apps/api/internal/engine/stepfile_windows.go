@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"errors"
 	"io"
 	"os"
 )
@@ -42,3 +43,5 @@ func openNoFollow(p string) (*os.File, error) {
 // stepUserCanReach: there is no step user on Windows; always "yes", so an
 // organization's step is refused.
 func stepUserCanReach(string, int, int) bool { return true }
+
+func checkShareRoot() error { return errors.New("no step user on Windows") }

@@ -81,6 +81,11 @@ func (e *Engine) orgExec() (*orgExec, error) {
 			return nil, fmt.Errorf("%s is readable by the step user; make its directory private to the server (chmod 0700 /data) before an organization's steps can run", p)
 		}
 	}
+	// The share root must be the server's and closed to writes by anyone
+	// else (stepexec.ShareRoot).
+	if err := checkShareRoot(); err != nil {
+		return nil, err
+	}
 	return &orgExec{envDir: dir}, nil
 }
 
@@ -215,40 +220,86 @@ func orgDirOf(p string) string {
 	return filepath.Join(stepexec.StepRoot, strings.SplitN(rel, string(filepath.Separator), 2)[0])
 }
 
-// sharedDir makes a directory the server creates for an organization's step
-// (story files, data files, a call dir, a scratch dir) usable by the step
-// user: group wfxstep through the run directory's setgid bit, rwx for the
-// group, nothing for others.
-func sharedDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o770); err != nil {
-		return err
+// orgShareDir is the server's own directory for one organization run under
+// stepexec.ShareRoot (2750, group wfxstep): the step user may read in it,
+// never create or rename.
+func (e *Engine) orgShareDir(runID uuid.UUID) (string, error) {
+	dir := filepath.Join(stepexec.ShareRoot, runID.String())
+	if err := os.Mkdir(dir, 0o750); err != nil && !os.IsExist(err) {
+		return "", err
 	}
-	return os.Chmod(dir, os.ModeSetgid|0o770)
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%s is not a directory of the server's", dir)
+	}
+	return dir, os.Chmod(dir, os.ModeSetgid|0o750)
 }
 
-// sharedTemp is os.MkdirTemp inside an organization's run directory.
-func sharedTemp(runDir, pattern string) (string, error) {
-	dir, err := os.MkdirTemp(runDir, pattern)
+// shareTemp makes a fresh directory in a share dir, PRIVATE until fill has
+// put its files in it; then the files get fileMode and the directory 2750.
+// Nothing is ever written where the step user could have put something
+// first.
+func shareTemp(shareDir, pattern string, fileMode os.FileMode, fill func(dir string) error) (string, error) {
+	dir, err := os.MkdirTemp(shareDir, pattern)
 	if err != nil {
 		return "", err
 	}
-	if err := os.Chmod(dir, os.ModeSetgid|0o770); err != nil {
-		os.RemoveAll(dir)
-		return "", err
+	fail := func(err error) (string, error) { os.RemoveAll(dir); return "", err }
+	if err := fill(dir); err != nil {
+		return fail(err)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return fail(err)
+	}
+	for _, ent := range ents {
+		if err := os.Chmod(filepath.Join(dir, ent.Name()), fileMode); err != nil {
+			return fail(err)
+		}
+	}
+	if err := os.Chmod(dir, os.ModeSetgid|0o750); err != nil {
+		return fail(err)
 	}
 	return dir, nil
+}
+
+// orgPath says whether dir is, or reaches through a link into, the step
+// root: an organization's. Decided on the path as given (lexically, and by
+// any link along it pointing into the step root) as well as resolved, so a
+// step that swaps its checkout for a link OUT of the step root does not turn
+// the server's git back into the server's.
+func orgPath(dir string) bool {
+	in := func(p string) bool {
+		p = filepath.Clean(p)
+		return p == stepexec.StepRoot || strings.HasPrefix(p, stepexec.StepRoot+string(filepath.Separator))
+	}
+	if dir == "" {
+		return false
+	}
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		if in(p) {
+			return true
+		}
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if t, err := os.Readlink(p); err == nil && in(t) {
+				return true
+			}
+		}
+		if p == filepath.Dir(p) {
+			break
+		}
+	}
+	return stepexec.UnderRoot(dir)
 }
 
 // gitAt runs git in dir. In an organization's run directory it runs as the
 // step user: a step can write .git/config (core.fsmonitor, a diff driver,
 // a hook) and git run there as the server would execute it as the server.
 func gitAt(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	if stepexec.UnderRoot(dir) {
-		real, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			real = dir
-		}
-		argv := stepexec.Wrap(stepHelper, "", real, append([]string{"/usr/bin/git"}, args...))
+	if orgPath(dir) {
+		// The helper resolves dir itself and refuses one outside the step
+		// root: never the server's git.
+		argv := stepexec.Wrap(stepHelper, "", filepath.Clean(dir), append([]string{"/usr/bin/git"}, args...))
 		c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		c.Env = []string{}
 		return c
@@ -327,16 +378,25 @@ func (e *Engine) prepareOrgWorkspace(ctx context.Context, runID uuid.UUID, input
 		if err != nil {
 			return "", fmt.Errorf("base %q is not a commit of %s", base, p)
 		}
-		bundle := filepath.Join(runDir, ".wfx-seed.bundle")
-		if out, err := exec.CommandContext(ctx, "git", "-C", p, "bundle", "create", "-q", bundle, "HEAD", "--all").CombinedOutput(); err != nil {
-			return "", fmt.Errorf("git bundle: %v: %s", err, bytes.TrimSpace(out))
-		}
-		defer os.Remove(bundle)
-		if err := os.Chmod(bundle, 0o640); err != nil {
+		// The bundle is streamed to the step user, who writes and clones it:
+		// the server writes nothing into the run directory.
+		bundle := exec.CommandContext(ctx, "git", "-C", p, "bundle", "create", "-q", "-", "HEAD", "--all")
+		pipe, err := bundle.StdoutPipe()
+		if err != nil {
 			return "", err
 		}
-		if _, err := org.asStep(ctx, runDir, nil, "/usr/bin/git", "clone", "-q", "--no-checkout", bundle, "repo"); err != nil {
-			return "", err
+		var bundleErr bytes.Buffer
+		bundle.Stderr = &bundleErr
+		if err := bundle.Start(); err != nil {
+			return "", fmt.Errorf("git bundle: %w", err)
+		}
+		_, cloneErr := org.asStep(ctx, runDir, pipe, "/bin/sh", "-c",
+			`cat > .wfx-seed.bundle && git clone -q --no-checkout .wfx-seed.bundle repo; rc=$?; rm -f .wfx-seed.bundle; exit $rc`)
+		if err := bundle.Wait(); err != nil {
+			return "", fmt.Errorf("git bundle: %v: %s", err, bytes.TrimSpace(bundleErr.Bytes()))
+		}
+		if cloneErr != nil {
+			return "", cloneErr
 		}
 		if _, err := org.asStep(ctx, runDir, nil, "/usr/bin/git", "-C", "repo", "checkout", "-q", "--detach", strings.TrimSpace(string(sha))); err != nil {
 			return "", err
@@ -382,24 +442,11 @@ func (e *Engine) restoreOrgArtifact(ctx context.Context, runID uuid.UUID, ws str
 		}
 	}
 	if len(files) > 0 {
-		var buf bytes.Buffer
-		tw := tar.NewWriter(&buf)
+		var entries []tarEntry
 		for rel, h := range files {
-			hh := *h
-			hh.Name = rel
-			if err := tw.WriteHeader(&hh); err != nil {
-				return err
-			}
-			if hh.Typeflag != tar.TypeSymlink {
-				if _, err := tw.Write(data[rel]); err != nil {
-					return err
-				}
-			}
+			entries = append(entries, tarEntry{hdr: *h, name: rel, body: data[rel]})
 		}
-		if err := tw.Close(); err != nil {
-			return err
-		}
-		if _, err := org.asStep(ctx, ws, &buf, "/bin/busybox", "tar", "-x", "-f", "-"); err != nil {
+		if err := org.untar(ctx, ws, entries); err != nil {
 			return fmt.Errorf("restore: %w", err)
 		}
 	}
@@ -407,29 +454,84 @@ func (e *Engine) restoreOrgArtifact(ctx context.Context, runID uuid.UUID, ws str
 	return nil
 }
 
-// removeOrgRunDir removes an organization run's directory through the
-// server's symlink to it. The step user's files are group-writable (the
-// helper's umask), so the server — a member of that group — can delete them.
-func removeOrgRunDir(link string) bool {
+// removeOrgRunDir removes an organization run's directory, given the
+// server's symlink to it, and the run's share directory. The run directory
+// is removed BY THE STEP USER: the step may have swapped it for a link to
+// /data, and a recursive delete through that link as the server would empty
+// /data. The helper refuses a run directory that is a link, and as the step
+// user a delete can only reach what the step user could delete anyway.
+func (e *Engine) removeOrgRunDir(link string) bool {
 	fi, err := os.Lstat(link)
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		return false
 	}
-	if target, err := os.Readlink(link); err == nil && filepath.Dir(target) == stepexec.StepRoot && stepexec.ValidRunName(filepath.Base(target)) {
-		// Child by child: os.RemoveAll(target) would open the step root,
-		// which the server may enter but not list (0730).
-		ents, _ := os.ReadDir(target)
-		for _, ent := range ents {
-			if err := os.RemoveAll(filepath.Join(target, ent.Name())); err != nil {
-				log.Printf("engine: removing %s: %v", target, err)
-			}
+	target, err := os.Readlink(link)
+	if err == nil && filepath.Dir(target) == stepexec.StepRoot && stepexec.ValidRunName(filepath.Base(target)) {
+		if org, err := e.orgExec(); err != nil {
+			log.Printf("engine: leaving %s: %v", target, err)
+		} else if out, err := org.asStep(context.Background(), target, nil, "/bin/sh", "-c", `d=$(pwd -P) && cd / && rm -rf -- "$d"`); err != nil {
+			log.Printf("engine: removing %s: %v %s", target, err, bytes.TrimSpace(out))
 		}
-		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-			log.Printf("engine: removing %s: %v", target, err)
-		}
+		_ = os.RemoveAll(filepath.Join(stepexec.ShareRoot, filepath.Base(target)))
 	}
 	_ = os.Remove(link)
 	return true
+}
+
+// tarEntry is one file for untar.
+type tarEntry struct {
+	hdr  tar.Header
+	name string
+	body []byte
+}
+
+// untar unpacks entries into dir AS THE STEP USER (busybox tar): files the
+// server puts into an organization's workspace are written by the step user,
+// so a link the step planted cannot carry a server write anywhere.
+func (o *orgExec) untar(ctx context.Context, dir string, entries []tarEntry) error {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, en := range entries {
+		h := en.hdr
+		h.Name = en.name
+		if h.Typeflag != tar.TypeSymlink {
+			h.Size = int64(len(en.body))
+		}
+		if err := tw.WriteHeader(&h); err != nil {
+			return err
+		}
+		if h.Typeflag != tar.TypeSymlink {
+			if _, err := tw.Write(en.body); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	_, err := o.asStep(ctx, dir, &buf, "/bin/busybox", "tar", "-x", "-f", "-")
+	return err
+}
+
+// orgCallDir makes a module call's directory, calls/<key> in the run
+// directory, as the step user, and checks it is still inside the run.
+func (o *orgExec) orgCallDir(ctx context.Context, runDir, callDir string) error {
+	rel, err := filepath.Rel(runDir, callDir)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		// callDir is under WorkDir/<run>, the symlink: compare resolved
+		real, rerr := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(callDir)))
+		if rerr != nil || real != runDir {
+			return fmt.Errorf("call directory %s is not in the run directory", callDir)
+		}
+		rel = filepath.Join("calls", filepath.Base(callDir))
+	}
+	if _, err := o.asStep(ctx, runDir, nil, "/bin/sh", "-c", `mkdir -p -- "$0"`, rel); err != nil {
+		return err
+	}
+	if orgDirOf(callDir) != runDir {
+		return fmt.Errorf("call directory %s left the run directory", callDir)
+	}
+	return nil
 }
 
 // orgShellKey carries the agent `bash` tool's shell for an organization's
@@ -503,7 +605,7 @@ func (e *Engine) orgBashShell(workdir string, env map[string]string, keys provid
 	if orgDirOf(workdir) == "" {
 		return orgShell{}, nil, fmt.Errorf("an organization's step runs only in its own run directory under %s", stepexec.StepRoot)
 	}
-	resolved, err := workflow.ResolveEnv(env)
+	resolved, err := resolveStepEnv(env, true)
 	if err != nil {
 		return orgShell{}, nil, err
 	}
@@ -513,4 +615,53 @@ func (e *Engine) orgBashShell(workdir string, env map[string]string, keys provid
 		return orgShell{}, nil, err
 	}
 	return orgShell{argv: argv, base: workdir}, drop, nil
+}
+
+// resolveStepEnv expands a step's env references. An organization's step
+// resolves them against its own env only (the project's values, the run's
+// facts, the file's own names) — never this process's environment, where
+// `${DATABASE_URL}` would hand it the server's.
+func resolveStepEnv(env map[string]string, isolated bool) ([]string, error) {
+	if !isolated {
+		return workflow.ResolveEnv(env)
+	}
+	return workflow.ResolveEnvFrom(env, func(name string) (string, bool) {
+		v, ok := env[name]
+		return v, ok
+	})
+}
+
+// stageOrgFiles is prepareAttachments for an organization's run.
+func (e *Engine) stageOrgFiles(ctx context.Context, runID uuid.UUID, def *workflow.Definition, workdir string) error {
+	if len(def.Mount) > 0 {
+		return errors.New("an organization's workflow cannot mount folders of the server (mount:); put what it needs in the repository or in the workflow's files")
+	}
+	if len(def.Files) > 0 {
+		if err := workflow.CheckFiles("workflow files", def.Files, nil); err != nil {
+			return err
+		}
+		org, err := e.orgExec()
+		if err != nil {
+			return err
+		}
+		var entries []tarEntry
+		for _, f := range def.Files {
+			mode := int64(f.Mode) & 0o777
+			if mode == 0 {
+				mode = 0o644
+			}
+			entries = append(entries, tarEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Mode: mode, ModTime: time.Now()},
+				name: filepath.ToSlash(filepath.Clean(filepath.FromSlash(f.Path))), body: f.Body})
+		}
+		if err := org.untar(ctx, workdir, entries); err != nil {
+			return fmt.Errorf("workflow files: %w", err)
+		}
+	}
+	e.mu.Lock()
+	if e.attached == nil {
+		e.attached = map[uuid.UUID]mountState{}
+	}
+	e.attached[runID] = mountState{Files: def.Files}
+	e.mu.Unlock()
+	return nil
 }

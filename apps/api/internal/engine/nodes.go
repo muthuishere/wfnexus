@@ -93,7 +93,7 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 		return nil, fmt.Errorf("step %s: %w", step.ID, err)
 	}
 	var org *orgExec
-	runDir := ""
+	runDir, shareDir := "", ""
 	if keys.isolated {
 		if org, err = e.orgExec(); err != nil {
 			return nil, fmt.Errorf("step %s: %w", step.ID, err)
@@ -101,28 +101,35 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 		if runDir = orgDirOf(data.WorkDir); runDir == "" {
 			return nil, fmt.Errorf("step %s: an organization's step runs only in its own run directory under %s", step.ID, stepexec.StepRoot)
 		}
+		if shareDir, err = e.orgShareDir(runID); err != nil {
+			return nil, fmt.Errorf("step %s: %w", step.ID, err)
+		}
 	}
 	dataDir := ""
-	if len(rt.Data) > 0 {
-		if runDir != "" {
-			dataDir, err = sharedTemp(runDir, ".wfx-data-")
-		} else {
-			dataDir, err = os.MkdirTemp("", "wfx-data-")
-		}
+	var script string
+	var dataEnv []string
+	switch {
+	case len(rt.Data) > 0 && shareDir != "":
+		// Written while the directory is still the server's alone, then
+		// opened to the step user for reading (stepuid.go, shareTemp).
+		dataDir, err = shareTemp(shareDir, "data-", 0o640, func(d string) error {
+			var ferr error
+			script, dataEnv, ferr = rt.For(sh.Name, d)
+			return ferr
+		})
 		if err != nil {
 			return nil, fmt.Errorf("step %s: %w", step.ID, err)
 		}
 		defer os.RemoveAll(dataDir)
-	}
-	script, dataEnv, err := rt.For(sh.Name, dataDir)
-	if err != nil {
-		return nil, fmt.Errorf("step %s: %w", step.ID, err)
-	}
-	if runDir != "" && dataDir != "" {
-		// written 0600 by the server: the step user reads them by group
-		ents, _ := os.ReadDir(dataDir)
-		for _, ent := range ents {
-			_ = os.Chmod(filepath.Join(dataDir, ent.Name()), 0o640)
+	case len(rt.Data) > 0:
+		if dataDir, err = os.MkdirTemp("", "wfx-data-"); err != nil {
+			return nil, fmt.Errorf("step %s: %w", step.ID, err)
+		}
+		defer os.RemoveAll(dataDir)
+		fallthrough
+	default:
+		if script, dataEnv, err = rt.For(sh.Name, dataDir); err != nil {
+			return nil, fmt.Errorf("step %s: %w", step.ID, err)
 		}
 	}
 	argv := sh.Command(script)
@@ -134,8 +141,9 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 	if step.Module != "" && e.cfg.WorkDir != "" {
 		callDir = filepath.Join(e.cfg.WorkDir, runID.String(), "calls", CallKey(step.ID))
 		mkCall := func() error { return os.MkdirAll(callDir, 0o700) }
-		if runDir != "" {
-			mkCall = func() error { return sharedDir(callDir) }
+		if org != nil {
+			// made by the step user, in its run directory (stepuid.go)
+			mkCall = func() error { return org.orgCallDir(ctx, runDir, callDir) }
 		}
 		if err := mkCall(); err != nil {
 			return nil, fmt.Errorf("step %s: call directory: %w", step.ID, err)
@@ -159,7 +167,7 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 	if err != nil {
 		return nil, fmt.Errorf("step %s: %w", step.ID, err)
 	}
-	stepEnv, err := workflow.ResolveEnv(env)
+	stepEnv, err := resolveStepEnv(env, keys.isolated)
 	if err != nil {
 		return nil, fmt.Errorf("step %s: %w", step.ID, err)
 	}
@@ -172,7 +180,7 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 		stepEnv = append(stepEnv, "WFX_MODULE_PROFILE="+prof)
 	}
 	// The step's story files (story.go): summary, outcome, state.
-	story, err := newStoryFiles(runDir)
+	story, err := newStoryFiles(shareDir)
 	if err != nil {
 		return nil, fmt.Errorf("step %s: story files: %w", step.ID, err)
 	}

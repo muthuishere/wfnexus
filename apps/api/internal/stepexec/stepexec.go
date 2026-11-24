@@ -39,6 +39,12 @@ const (
 	// default-tenant run), so a step can reach its own run and nothing of the
 	// server's. root:wfxstep 0730: a step may create and enter, never list.
 	StepRoot = "/var/lib/wfx-steps"
+	// ShareRoot holds what the SERVER makes for an organization's step — its
+	// story files and data files — owned by the server, group wfxstep,
+	// 2750: the step user reads them (and writes the story files' contents)
+	// but can never create, rename or replace an entry, so nothing the
+	// server writes or reads there can be swapped for a link.
+	ShareRoot = "/var/lib/wfx-stepshare"
 	// HelperPath is where the image installs the helper (root:wfx 4750).
 	HelperPath = "/usr/local/libexec/wfx-stepexec"
 	// MaxEnvBytes caps the env file.

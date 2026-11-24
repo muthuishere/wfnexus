@@ -3,10 +3,13 @@
 package engine
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/muthuishere/wfnexus/apps/api/internal/stepexec"
 )
 
 // readStepFile reads a file a step may have written — or replaced with a
@@ -83,4 +86,18 @@ func stepUserCanReach(p string, stepUID, stepGID int) bool {
 			return true
 		}
 	}
+}
+
+// checkShareRoot: stepexec.ShareRoot must be a real directory of this
+// process's uid that nobody else may write.
+func checkShareRoot() error {
+	fi, err := os.Lstat(stepexec.ShareRoot)
+	if err != nil || !fi.IsDir() {
+		return fmt.Errorf("%s is missing", stepexec.ShareRoot)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Getuid() || fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s must be the server's and writable by nobody else", stepexec.ShareRoot)
+	}
+	return nil
 }

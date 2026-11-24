@@ -59,6 +59,13 @@ func EnvKeys(env map[string]string) []string {
 // The alternative — an empty string — is how a step runs with no credential and
 // fails somewhere far away with a 401 that says nothing about the cause.
 func ResolveEnv(env map[string]string) ([]string, error) {
+	return ResolveEnvFrom(env, os.LookupEnv)
+}
+
+// ResolveEnvFrom is ResolveEnv with references read through lookup instead
+// of this process's environment — for a step whose references must never
+// reach the server's own variables (an organization's: engine/stepuid.go).
+func ResolveEnvFrom(env map[string]string, lookup func(string) (string, bool)) ([]string, error) {
 	if len(env) == 0 {
 		return nil, nil
 	}
@@ -72,7 +79,7 @@ func ResolveEnv(env map[string]string) ([]string, error) {
 			if name == "" {
 				name = m[2]
 			}
-			val, ok := os.LookupEnv(name)
+			val, ok := lookup(name)
 			if !ok {
 				unset = append(unset, name)
 			}

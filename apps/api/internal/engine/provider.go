@@ -220,7 +220,7 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 				own[n] = v
 			}
 		}
-		env, err := workflow.ResolveEnv(own)
+		env, err := resolveStepEnv(own, keys.isolated)
 		if err != nil {
 			return resolved{}, fmt.Errorf("step %s: %w", step.ID, err)
 		}
@@ -234,6 +234,11 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 		env = append(env, e.isolationEnv(keys)...)
 		// Devin discovers skills natively from <workdir>/.devin/skills, so the
 		// step's skills are put where it looks, not only described in the soul.
+		// That is the server writing into the workspace, and devin's prompt
+		// file is the server's (0600): not for an organization's step.
+		if org != nil && agentadapter.IsDevin(p.Preset, p.Command) {
+			return resolved{}, fmt.Errorf("step %s: provider %q (devin) is not available to an organization's steps yet", step.ID, p.Name)
+		}
 		if agentadapter.IsDevin(p.Preset, p.Command) {
 			if err := agentadapter.MaterializeSkills(workdir, e.skillDirs(step)); err != nil {
 				return resolved{}, fmt.Errorf("step %s: %w", step.ID, err)

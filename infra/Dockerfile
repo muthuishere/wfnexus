@@ -116,15 +116,19 @@ RUN mkdir -p /data /home/wfx/.local/share/opencode /home/wfx/.config/opencode /h
  && chown -R wfx /data /app /home/wfx \
  && chmod 0700 /data
 # The step user's side (stepexec): the setuid helper only the server's group
-# may run, and the root of every organization run directory — enter and
-# create, never list. The server refuses organization steps when /data is
-# readable by the step user, or the helper is not exactly this.
+# may run; the root of every organization run directory — enter and create,
+# never list; and the server's own share root, which the step user may read
+# but never write (story and data files). The server refuses organization
+# steps when /data is readable by the step user, or any of this is not
+# exactly so.
 COPY --from=api /out/wfx-stepexec /usr/local/libexec/wfx-stepexec
 RUN chown root:wfx /usr/local/libexec/wfx-stepexec \
  && chmod 4750 /usr/local/libexec/wfx-stepexec \
- && mkdir -p /var/lib/wfx-steps \
+ && mkdir -p /var/lib/wfx-steps /var/lib/wfx-stepshare \
  && chown root:wfxstep /var/lib/wfx-steps \
  && chmod 0730 /var/lib/wfx-steps \
+ && chown wfx:wfxstep /var/lib/wfx-stepshare \
+ && chmod 2750 /var/lib/wfx-stepshare \
  && chmod 0711 /home/wfx /home/wfx/.local /home/wfx/.local/share \
  && chmod 0700 /home/wfx/.claude /home/wfx/.config /home/wfx/.local/share/opencode
 USER wfx

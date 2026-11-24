@@ -65,40 +65,36 @@ type storyFiles struct {
 }
 
 // newStoryFiles makes a step's story files: in the machine's temp dir, or,
-// for an organization's step, in its run directory (runDir), group-writable
-// so the step user can write them (stepuid.go).
-func newStoryFiles(runDir string) (*storyFiles, error) {
+// for an organization's step, in the run's share directory (shareDir), where
+// the step user may write the files but never replace them (stepuid.go).
+func newStoryFiles(shareDir string) (*storyFiles, error) {
+	// Created empty so `>>` and `cat` both work from the first line.
+	create := func(dir string) error {
+		for _, n := range []string{"summary.md", "outcome", "state.json"} {
+			if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	var dir string
 	var err error
-	if runDir != "" {
-		dir, err = sharedTemp(runDir, ".wfx-story-")
-	} else {
-		dir, err = os.MkdirTemp("", "wfx-story-")
+	if shareDir != "" {
+		dir, err = shareTemp(shareDir, "story-", 0o660, create)
+	} else if dir, err = os.MkdirTemp("", "wfx-story-"); err == nil {
+		if err = create(dir); err != nil {
+			os.RemoveAll(dir)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	mode := os.FileMode(0o600)
-	if runDir != "" {
-		mode = 0o660
-	}
-	f := &storyFiles{
+	return &storyFiles{
 		dir:     dir,
 		summary: filepath.Join(dir, "summary.md"),
 		outcome: filepath.Join(dir, "outcome"),
 		state:   filepath.Join(dir, "state.json"),
-	}
-	// Created empty so `>>` and `cat` both work from the first line.
-	for _, p := range []string{f.summary, f.outcome, f.state} {
-		if err := os.WriteFile(p, nil, mode); err == nil {
-			err = os.Chmod(p, mode)
-		}
-		if err != nil {
-			os.RemoveAll(dir)
-			return nil, err
-		}
-	}
-	return f, nil
+	}, nil
 }
 
 func (f *storyFiles) env() map[string]string {

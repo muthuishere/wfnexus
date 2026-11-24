@@ -19,8 +19,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-
-	"github.com/muthuishere/wfnexus/apps/api/internal/stepexec"
 )
 
 // A run's checkout (WorkDir/<runID>/worktree or /repo) is ~60-70 MB of the
@@ -106,7 +104,7 @@ func (e *Engine) removeRunDir(runID uuid.UUID) {
 	}
 	dir := filepath.Join(e.cfg.WorkDir, runID.String())
 	// An organization's run: a symlink to its directory under the step root.
-	if removeOrgRunDir(dir) {
+	if e.removeOrgRunDir(dir) {
 		return
 	}
 	commons := detachWorktrees(dir)
@@ -541,7 +539,7 @@ func (e *Engine) restoreArtifact(ctx context.Context, runID uuid.UUID, ws string
 	if !ok {
 		return nil
 	}
-	if stepexec.UnderRoot(ws) {
+	if orgPath(ws) {
 		return e.restoreOrgArtifact(ctx, runID, ws, m, patch, files, data)
 	}
 	if len(patch) > 0 && m.Git {

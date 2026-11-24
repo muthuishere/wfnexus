@@ -519,6 +519,13 @@ type mountState struct {
 // prepareAttachments attaches the workflow's mounts and stages its own files
 // into the run's workspace. It runs once per resume, before any step.
 func (e *Engine) prepareAttachments(ctx context.Context, runID uuid.UUID, def *workflow.Definition, workdir string) error {
+	// An organization's run: no folder of this machine is attached (a
+	// read-only mount is a copy made BY THE SERVER, of anything the server
+	// can read), and the workflow's own files are written by the step user
+	// (stepuid.go), never by the server into a directory the step controls.
+	if e.runIsolated(ctx, runID) {
+		return e.stageOrgFiles(ctx, runID, def, workdir)
+	}
 	// Mounts go in FIRST and the workflow's own files second, so the ordering
 	// matches the rule: a sidecar may never land inside a mount, and if one
 	// ever did it is refused rather than quietly written over somebody's data.
