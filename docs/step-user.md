@@ -71,20 +71,41 @@ it and create in it, but cannot list it. For an organization's run:
 
 - `wfx-stepexec --init <run>` makes `/var/lib/wfx-steps/<run>`, mode `2770`, as the
   step user. The server's usual path, `$WFX_WORKDIR/<run>`, is a symlink to it, so
-  `calls/`, `secrets/`, the archive and the cleanup keep their paths.
-- The checkout is made by the step user. For `repo_path`, the server bundles the
-  project's checkout into the run directory and the step user clones the bundle. A git
-  worktree is not used, because its `.git` points back into `/data`. `isolate: false`
-  is refused. For `repo_url`, the step user clones it, without any of the server's
-  credentials.
-- Story files, data files and module call dirs are created group-writable inside the
-  run directory. The server reads them back with `O_NOFOLLOW`, regular files only,
-  never blocking. A step that swaps `$WFX_STEP_SUMMARY` for a symlink to the secrets
-  key gets nothing back.
+  the archive and the cleanup keep their paths.
+
+**The rule for the server: it never writes, deletes or runs anything by path in a
+directory the step user can write.** The step user can create, rename or replace any
+entry in its run directory, so any server action there by path can be redirected,
+for example to `/data`:
+
+- The checkout is made by the step user. For `repo_path`, the server streams a
+  `git bundle` of the project's checkout to the step user, who writes and clones it.
+  A git worktree is not used, because its `.git` points back into `/data`.
+  `isolate: false` is refused. For `repo_url`, the step user clones it, without any of
+  the server's credentials. The workflow's own `files:` and a retried run's artifact
+  are unpacked by the step user (busybox tar). Module call dirs are made by the step
+  user.
+- Story files and data files are the server's, in `/var/lib/wfx-stepshare/<run>`
+  (`wfx:wfxstep 2750`). The step user may write a story file's contents but cannot
+  create, rename or replace an entry there. They are filled while the directory is
+  still private, and read back with `O_NOFOLLOW`, regular files only, never blocking.
 - The server never runs git in an organization's workspace as itself. The step's diff,
   the run's archive, `rev-parse` and the restore of a retried run all go through the
-  helper. Otherwise a planted `core.fsmonitor` or `diff.external` would execute as
-  the server.
+  helper. Otherwise a planted `core.fsmonitor` or `diff.external` would execute as the
+  server. This is decided on the path as given and on any link along it, so a checkout
+  swapped for a link out of the step root is refused, not handed back to the server's
+  git.
+- The run directory is removed by the step user (`rm -rf` through the helper, which
+  refuses a run directory that has become a link). Before this, a step that replaced
+  its run directory with `ln -s /data` made the server empty `/data` at the end of the
+  run.
+- An organization's workflow may not `mount:` folders of the server: a read-only mount
+  is a copy the server makes of anything it can read. The `devin` preset is not
+  available to organizations, because its skills and prompt file are written into the
+  workspace by the server.
+- `${VAR}` in an organization's step `env:` resolves against its own env (the project's
+  values, the run's facts, the file's own names), never the server's process
+  environment.
 
 **What runs through it.** Every step process of an organization's project:
 
@@ -93,7 +114,9 @@ it and create in it, but cannot list it. For an organization's run:
   follows `--` (`provider.go`). The kept-warm `claude` preset becomes one-shot
   `claude -p` for organizations.
 - The agent's `bash` tool, through toolnexus' `BuiltinsConfig.Shell`. Its file tools
-  are confined to the workspace by canonical path (`ConfineToBaseDir`).
+  (`read`, `write`, `edit`, ...) still run inside the server, confined to the workspace
+  by canonical path (`ConfineToBaseDir`). That is NOT a uid boundary; see the open
+  items below.
 
 The decision is `projectIsolated` (`byok.go`), which fails closed. Default-tenant
 projects, which include every project of a single-owner install, run exactly as
@@ -123,9 +146,11 @@ RUN chmod 0700 /data
 COPY --from=api /out/wfx-stepexec /usr/local/libexec/wfx-stepexec
 RUN chown root:wfx /usr/local/libexec/wfx-stepexec \
  && chmod 4750 /usr/local/libexec/wfx-stepexec \
- && mkdir -p /var/lib/wfx-steps \
+ && mkdir -p /var/lib/wfx-steps /var/lib/wfx-stepshare \
  && chown root:wfxstep /var/lib/wfx-steps \
  && chmod 0730 /var/lib/wfx-steps \
+ && chown wfx:wfxstep /var/lib/wfx-stepshare \
+ && chmod 2750 /var/lib/wfx-stepshare \
  && chmod 0711 /home/wfx /home/wfx/.local /home/wfx/.local/share \
  && chmod 0700 /home/wfx/.claude /home/wfx/.config /home/wfx/.local/share/opencode
 ```
@@ -164,6 +189,15 @@ the old tree, the same tests show the leak.
 
 ## What it does not cover yet
 
+- **The agent's file tools run as the server.** `read`, `write`, `edit` and
+  `apply_patch` are toolnexus built-ins inside `wfx-server`. They are confined to the
+  workspace by canonical path, but that is a check and then an open. Any process of
+  the step user (this run's or another organization's) can swap a path component for
+  a link between the two. The result is a read of `/data/secret.key` returned to the
+  model, or a write of model-chosen content anywhere the server can write. Closing
+  this needs those tools re-implemented to run through the helper, or withheld from
+  organizations' steps. **This is the largest open item.**
+
 - **Every organization shares uid 10002.** One organization's step can read another's
   `/proc/<pid>/environ` (the other's project keys) and its run directory while both
   run, and can signal it. The run root is not listable, but `/proc/<pid>/cwd` names
@@ -179,6 +213,11 @@ the old tree, the same tests show the leak.
   theirs, which is correct for bring-your-own-key. The `devin` preset passes its
   prompt by a 0600 file the adapter makes as the server, which the step user cannot
   read. ACP presets that start through `npx` (claude, codex) are not on the allowlist.
+- A run directory that a step moved aside (`mv <run> <run>.x`) is left behind; nothing
+  sweeps the step root yet.
+- The server's git in a checkout swapped for a link out of the step root is refused
+  by the helper. Before that, git's own `safe.directory` ownership check was the only
+  guard: the container test for it passes on the old code too.
 - A step killed by SIGKILL of its supervisor (the adapter's `CommandContext` on
   cancel) takes its direct child with it (parent-death signal). Grandchildren that left
   the process group are not killed. The `run:` path sends SIGTERM first.
