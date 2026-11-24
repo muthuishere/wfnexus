@@ -61,9 +61,10 @@ cannot be signalled by 10001, so an exec-in-place helper would make timeouts and
 cancels useless. The helper therefore starts a child stage (itself again), which does
 all of the above. The supervisor then drops to real uid 10001, effective uid 10002 and
 saved uid 10001: the server can signal it, it can signal the step, and it holds no
-root. It relays SIGTERM, SIGINT and the other signals to the step's process group.
-It is a child subreaper, so whatever the step forks is killed and reaped with the
-step. It exits with the step's status.
+root. It relays SIGTERM, SIGINT and the other signals to the step's process group,
+and 2 s after the first one it kills the step's whole tree itself. It is a child
+subreaper, so whatever the step forks (`setsid` included) is killed and reaped with
+the step. It exits with the step's status.
 
 **Where the work happens.** `/data` stays `0700 wfx`. The step root,
 `/var/lib/wfx-steps`, is `root:wfxstep 0730`: the step user and the server can enter
@@ -95,6 +96,9 @@ for example to `/data`:
   server. This is decided on the path as given and on any link along it, so a checkout
   swapped for a link out of the step root is refused, not handed back to the server's
   git.
+- An attachment a `send` step takes from the workspace is read by the step user and
+  handed to the server as a private copy. The run's artifact is packed by the step
+  user (busybox tar).
 - The run directory is removed by the step user (`rm -rf` through the helper, which
   refuses a run directory that has become a link). Before this, a step that replaced
   its run directory with `ln -s /data` made the server empty `/data` at the end of the
@@ -201,8 +205,10 @@ the old tree, the same tests show the leak.
 - **Every organization shares uid 10002.** One organization's step can read another's
   `/proc/<pid>/environ` (the other's project keys) and its run directory while both
   run, and can signal it. The run root is not listable, but `/proc/<pid>/cwd` names
-  the other directory. Closing this needs a uid per tenant (or per run) or user
-  namespaces.
+  the other directory. A 10002 process that outlives its step (see the cancel item
+  below) can read every later organization's step environment. Closing this needs a
+  uid per tenant (or per run) or user namespaces. **This is the second open item that
+  keeps the gate partly open.**
 - `/tmp` is shared, world-writable and sticky, between all step processes.
 - Network: a step can reach anything the container can, including the server on
   127.0.0.1 and any internal service (Postgres, S3, the metadata endpoint).
@@ -218,8 +224,16 @@ the old tree, the same tests show the leak.
 - The server's git in a checkout swapped for a link out of the step root is refused
   by the helper. Before that, git's own `safe.directory` ownership check was the only
   guard: the container test for it passes on the old code too.
-- A step killed by SIGKILL of its supervisor (the adapter's `CommandContext` on
-  cancel) takes its direct child with it (parent-death signal). Grandchildren that left
-  the process group are not killed. The `run:` path sends SIGTERM first.
+- Cancel: a `run:` step and the agent `bash` tool send the supervisor SIGTERM first,
+  and the supervisor kills and reaps the whole tree. An agent CLI cancelled by the
+  adapter (`CommandContext`) and an ACP agent's `Close` SIGKILL the supervisor at
+  once. Only its direct child dies with it (parent-death signal). Anything that child
+  forked survives as a 10002 process.
+- `/var/lib/wfx-steps` and `/var/lib/wfx-stepshare` are on the container layer. A
+  redeploy loses the workspace of an organization run that is paused for approval.
+  Hosted needs volumes there, with the same owners and modes.
+- Volumes that already exist for `~/.claude`, `~/.config` and opencode keep their old
+  mode (0755). The gate checks only `/data`, the key and the database.
+- Every organization run makes a full `git bundle --all` of the project's checkout.
 - Workers (`runs-on`) and remote runners do their own isolation. This covers the
   server's own runner only.
