@@ -284,6 +284,7 @@ func TestSaaSOnlyNoRouteCreatesAnAccount(t *testing.T) {
 func TestSaaSOnlyTheAccountCreatorsAreKnown(t *testing.T) {
 	want := []string{
 		"identity_boot.go: CreateUser",                    // the first boot's admin
+		"identity_boot.go: CreateUser",                    // the first boot's admin from supplied credentials (#37): fresh database only, exits after
 		"internal/api/admin.go: CreateUser",               // POST /api/users, refused under breakglass
 		"internal/api/providers.go: CreateUser",           // a provider's first sign-in
 		"internal/auth/authenticator.go: CreateFirstUser", // a loopback install's first account
