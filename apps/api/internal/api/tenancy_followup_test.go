@@ -898,6 +898,7 @@ func testOrgListingsFiltersAndTotalsStayInTheTenant(t *testing.T) {
 // globex's (`deploy`, which globex loads first). Another tenant's workflow
 // answers as one not loaded; nothing starts in globex.
 func TestOrgStartResolvesInsideTheParentsTenant(t *testing.T) {
+	orgRunsNeedTheStepUser(t)
 	orgOnBothStores(t, testOrgStartResolvesInsideTheParentsTenant)
 }
 

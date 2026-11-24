@@ -19,6 +19,7 @@ import (
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/engine"
 	"github.com/muthuishere/wfnexus/apps/api/internal/judge"
+	"github.com/muthuishere/wfnexus/apps/api/internal/stepexec"
 	"github.com/muthuishere/wfnexus/apps/api/internal/store"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
 )
@@ -136,7 +137,22 @@ func (f *orgFixture) setEnv(t *testing.T, project, key, value string) {
 	}
 }
 
-func TestByokModelKeys(t *testing.T) { orgOnBothStores(t, testByokModelKeys) }
+// orgRunsNeedTheStepUser skips a test whose organization run must really
+// execute. Since hosted #41 an organization's run is refused on a machine
+// without the step user (wfx-stepexec: Linux, the server image) — it never
+// falls back to running as the server. These run in the server image
+// (docs/step-user.md, "Running the container tests").
+func orgRunsNeedTheStepUser(t *testing.T) {
+	t.Helper()
+	if err := stepexec.Check(stepexec.HelperPath); err != nil {
+		t.Skipf("an organization's run needs the step user: %v", err)
+	}
+}
+
+func TestByokModelKeys(t *testing.T) {
+	orgRunsNeedTheStepUser(t)
+	orgOnBothStores(t, testByokModelKeys)
+}
 
 func testByokModelKeys(t *testing.T) {
 	srv := newByokServer(t)
@@ -218,7 +234,10 @@ func testByokDefaultTenantFallsBackToTheProcess(t *testing.T) {
 
 // The key value never reaches an API answer, an event, a step's output, an
 // error or the log — even when the provider quotes it back.
-func TestByokKeyNeverLeaks(t *testing.T) { orgOnBothStores(t, testByokKeyNeverLeaks) }
+func TestByokKeyNeverLeaks(t *testing.T) {
+	orgRunsNeedTheStepUser(t)
+	orgOnBothStores(t, testByokKeyNeverLeaks)
+}
 
 func testByokKeyNeverLeaks(t *testing.T) {
 	srv := newByokServer(t)
@@ -349,6 +368,7 @@ func testByokJudgeUsesTheProjectsKey(t *testing.T) {
 // A shell step of an organization's project never inherits this process's
 // provider keys: each is the project's own value, or empty.
 func TestByokShellStepGetsNoCompanyKey(t *testing.T) {
+	orgRunsNeedTheStepUser(t)
 	orgOnBothStores(t, testByokShellStepGetsNoCompanyKey)
 }
 
@@ -387,6 +407,7 @@ var byokPlanted = map[string]string{
 // environment but the allowlist (PATH, …) and the project's own values; a
 // default-tenant step is unchanged.
 func TestByokOrgProcessesStartFromAnAllowlist(t *testing.T) {
+	orgRunsNeedTheStepUser(t)
 	orgOnBothStores(t, testByokOrgProcessesStartFromAnAllowlist)
 }
 
@@ -396,7 +417,17 @@ func testByokOrgProcessesStartFromAnAllowlist(t *testing.T) {
 		t.Setenv(k, v)
 	}
 	f := byokFixture(t, srv)
-	dir := t.TempDir()
+	// An organization's step runs as the step user (hosted #41), which
+	// cannot write into this process's private temp dirs: the dumps go to
+	// a directory it may write.
+	dir, err := os.MkdirTemp("", "byok-dump-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range []struct{ project, name string }{{orgAcmeP, "env-acme"}, {orgSoloP, "env-solo"}} {
 		orgYAML(t, f.dirs[c.project], c.name+"-agent.yaml", "name: "+c.name+"-agent\nsteps:\n  - id: a\n    provider: printenv\n    prompt: hi\n    max_attempts: 1\n    env:\n      DUMP_TO: "+filepath.Join(dir, c.name+"-agent.env")+"\n    output_schema:\n      type: object\n")
 		orgYAML(t, f.dirs[c.project], c.name+"-shell.yaml", "name: "+c.name+"-shell\nsteps:\n  - id: sh\n    run: env > "+filepath.Join(dir, c.name+"-shell.env")+"\n")
