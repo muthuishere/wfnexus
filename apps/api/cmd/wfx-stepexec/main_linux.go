@@ -91,10 +91,11 @@ func supervise(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	if req.Init != "" {
+	if req.Init != "" || req.Rmdir != "" || req.Kill {
 		// Nothing long-lived to supervise.
 		return child(args)
 	}
+	uid := req.UID
 	cmd := &exec.Cmd{
 		Path:   "/proc/self/exe",
 		Args:   append([]string{"wfx-stepexec", childFlag}, args...),
@@ -125,15 +126,15 @@ func supervise(args []string) int {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		return refusal(stepexec.ExitDropGroups, "supervisor: setgroups failed")
 	}
-	if err := unix.Setresgid(stepexec.StepGID, stepexec.StepGID, stepexec.StepGID); err != nil {
+	if err := unix.Setresgid(uid, uid, uid); err != nil {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		return refusal(stepexec.ExitDropGID, "supervisor: setresgid failed")
 	}
-	if err := unix.Setresuid(stepexec.CallerUID, stepexec.StepUID, stepexec.CallerUID); err != nil {
+	if err := unix.Setresuid(stepexec.CallerUID, uid, stepexec.CallerUID); err != nil {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		return refusal(stepexec.ExitDropUID, "supervisor: setresuid failed")
 	}
-	if r, e, s := unix.Getresuid(); r != stepexec.CallerUID || e != stepexec.StepUID || s != stepexec.CallerUID {
+	if r, e, s := unix.Getresuid(); r != stepexec.CallerUID || e != uid || s != stepexec.CallerUID {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		return refusal(stepexec.ExitVerify, "supervisor: uids did not drop")
 	}
@@ -153,10 +154,13 @@ loop:
 				force = time.After(killAfter)
 			}
 		case <-force:
+			// Cancelled or timed out: EVERY process of the run's uid goes,
+			// wherever it was re-parented or whatever session it made.
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			for _, pid := range childrenOf(os.Getpid()) {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 			}
+			killUID(uid)
 		case werr = <-done:
 			break loop
 		}
@@ -201,6 +205,62 @@ func reap(pgid int) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// killUID SIGKILLs every process whose real uid is uid, until none is left
+// (a fork between the scan and the kill is caught by the next pass). The
+// caller's effective uid is uid, so the kernel lets it signal exactly
+// those — never kill(-1), which from a real uid of 10001 would reach the
+// server too.
+func killUID(uid int) {
+	self := os.Getpid()
+	for pass := 0; pass < 50; pass++ {
+		found := 0
+		for _, pid := range uidProcs(uid) {
+			if pid == self {
+				continue
+			}
+			found++
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		// (no wait here: the supervisor reaps its own children, and a
+		// killed process stops counting once it is a zombie)
+		if found == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// uidProcs lists the live (not zombie) processes whose real uid is uid.
+func uidProcs(uid int) []int {
+	var out []int
+	ents, _ := os.ReadDir("/proc")
+	want := strconv.Itoa(uid)
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/status")
+		if err != nil {
+			continue
+		}
+		var ruid, state string
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 2 && f[0] == "Uid:" {
+				ruid = f[1]
+			}
+			if len(f) >= 2 && f[0] == "State:" {
+				state = f[1]
+			}
+		}
+		if ruid == want && state != "Z" {
+			out = append(out, pid)
+		}
+	}
+	return out
 }
 
 // childrenOf lists the pids whose parent is ppid.
@@ -299,22 +359,25 @@ func readEnvFile(p string, caller int) ([]string, error) {
 
 // dropToStep is the one-way drop: supplementary groups, then gid, then uid,
 // each checked; then every id verified and root proven gone.
-func dropToStep() int {
+func dropToStep(uid int) int {
 	if err := unix.Setgroups([]int{}); err != nil {
 		return refusal(stepexec.ExitDropGroups, "setgroups failed")
 	}
-	if err := unix.Setgid(stepexec.StepGID); err != nil {
+	if !stepexec.ValidUID(uid) {
+		return refusal(stepexec.ExitUID, "not a run uid")
+	}
+	if err := unix.Setgid(uid); err != nil {
 		return refusal(stepexec.ExitDropGID, "setgid failed")
 	}
-	if err := unix.Setuid(stepexec.StepUID); err != nil {
+	if err := unix.Setuid(uid); err != nil {
 		return refusal(stepexec.ExitDropUID, "setuid failed")
 	}
 	ru, eu, su := unix.Getresuid()
 	rg, eg, sg := unix.Getresgid()
-	if unix.Getuid() != stepexec.StepUID || unix.Geteuid() != stepexec.StepUID ||
-		unix.Getgid() != stepexec.StepGID || unix.Getegid() != stepexec.StepGID ||
-		ru != stepexec.StepUID || eu != stepexec.StepUID || su != stepexec.StepUID ||
-		rg != stepexec.StepGID || eg != stepexec.StepGID || sg != stepexec.StepGID {
+	if unix.Getuid() != uid || unix.Geteuid() != uid ||
+		unix.Getgid() != uid || unix.Getegid() != uid ||
+		ru != uid || eu != uid || su != uid ||
+		rg != uid || eg != uid || sg != uid {
 		return refusal(stepexec.ExitVerify, "ids are not the step user's after the drop")
 	}
 	if g, err := unix.Getgroups(); err != nil || len(g) != 0 {
@@ -339,25 +402,18 @@ func child(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	if req.Init != "" {
-		// The run directory is made BY the step user, so it is the step
-		// user's: nothing is created or chowned as root.
-		if c := dropToStep(); c != 0 {
+	switch {
+	case req.Init != "":
+		return initRunDir(req.Init, req.UID)
+	case req.Rmdir != "":
+		return rmRunDir(req.Rmdir, req.UID)
+	case req.Kill:
+		// As the run's uid, never root: it can signal that uid's
+		// processes and nothing else.
+		if c := dropToStep(req.UID); c != 0 {
 			return c
 		}
-		dir := filepath.Join(stepexec.StepRoot, req.Init)
-		if err := unix.Mkdir(dir, 0o770); err != nil && !errors.Is(err, unix.EEXIST) {
-			return refusal(stepexec.ExitInit, "mkdir failed")
-		}
-		var st unix.Stat_t
-		if err := unix.Lstat(dir, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || int(st.Uid) != stepexec.StepUID {
-			return refusal(stepexec.ExitInit, "run directory exists and is not the step user's")
-		}
-		// setgid: everything made inside belongs to group wfxstep, which the
-		// server is a member of — that is how it reads results and cleans up.
-		if err := unix.Chmod(dir, 0o2770); err != nil {
-			return refusal(stepexec.ExitInit, "chmod failed")
-		}
+		killUID(req.UID)
 		return 0
 	}
 
@@ -380,7 +436,7 @@ func child(args []string) int {
 			return refusal(stepexec.ExitWorkdir, "cannot read the current directory")
 		}
 	}
-	workdir, err := stepexec.CheckWorkdir(wd, stepexec.StepRoot, filepath.EvalSymlinks, lstat)
+	workdir, err := stepexec.CheckWorkdir(wd, stepexec.StepRoot, req.UID, filepath.EvalSymlinks, lstat)
 	if err != nil {
 		return fail(err)
 	}
@@ -392,7 +448,7 @@ func child(args []string) int {
 	}
 
 	// --- drop, for good ---
-	if c := dropToStep(); c != 0 {
+	if c := dropToStep(req.UID); c != 0 {
 		return c
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
@@ -411,14 +467,82 @@ func child(args []string) int {
 	if err := unix.Chdir(workdir); err != nil {
 		return refusal(stepexec.ExitChdir, "chdir failed")
 	}
-	unix.Umask(0o007)
-	if env == nil {
-		env = []string{}
+	// Nothing the run makes is readable by anyone else, /tmp included.
+	unix.Umask(0o077)
+	// The run's own temp dir, made by the run's uid, 0700; TMPDIR, TMP and
+	// TEMP point there whatever the env file said.
+	runDir := filepath.Join(stepexec.StepRoot, strings.SplitN(strings.TrimPrefix(workdir, stepexec.StepRoot+"/"), "/", 2)[0])
+	tmp := filepath.Join(runDir, stepexec.TmpName)
+	if err := unix.Mkdir(tmp, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return refusal(stepexec.ExitChdir, "cannot make the run's temp dir")
 	}
+	var tst unix.Stat_t
+	if err := unix.Lstat(tmp, &tst); err != nil || tst.Mode&unix.S_IFMT != unix.S_IFDIR || int(tst.Uid) != req.UID {
+		return refusal(stepexec.ExitChdir, "the run's temp dir is not the run's")
+	}
+	var kept []string
+	for _, kv := range env {
+		if n, _, _ := strings.Cut(kv, "="); n != "TMPDIR" && n != "TMP" && n != "TEMP" {
+			kept = append(kept, kv)
+		}
+	}
+	env = append(kept, "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp)
 	// The RESOLVED path is executed; argv[0] stays as given (busybox picks
 	// its applet from it).
 	err = unix.Exec(target, req.Argv, env)
 	return refusal(stepexec.ExitExec, "exec failed: "+errno(err))
+}
+
+// initRunDir makes StepRoot/<name> for uid, as root (the step root is
+// root's 0711: no run can create, rename or remove in it), mode 0711, and
+// hands it to uid. An existing one must already be a real directory of
+// uid's. Done on a descriptor opened without following a link.
+func initRunDir(name string, uid int) int {
+	dir := filepath.Join(stepexec.StepRoot, name)
+	if err := unix.Mkdir(dir, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return refusal(stepexec.ExitInit, "mkdir failed")
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return refusal(stepexec.ExitInit, "run directory is not a directory")
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return refusal(stepexec.ExitInit, "stat failed")
+	}
+	switch int(st.Uid) {
+	case 0: // just made
+		if err := unix.Fchown(fd, uid, uid); err != nil {
+			return refusal(stepexec.ExitInit, "chown failed")
+		}
+		// enter, not list, for others: the server starts processes there
+		// (an ACP agent's cwd); everything inside is the run's alone
+		if err := unix.Fchmod(fd, 0o711); err != nil {
+			return refusal(stepexec.ExitInit, "chmod failed")
+		}
+	case uid:
+	default:
+		return refusal(stepexec.ExitInit, "run directory belongs to another uid")
+	}
+	return 0
+}
+
+// rmRunDir removes StepRoot/<name> — already emptied by uid itself — if it
+// is uid's. rmdir never follows a link and never removes a non-empty dir.
+func rmRunDir(name string, uid int) int {
+	dir := filepath.Join(stepexec.StepRoot, name)
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		return 0
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || int(st.Uid) != uid {
+		return refusal(stepexec.ExitInit, "run directory is not the run's")
+	}
+	if err := unix.Rmdir(dir); err != nil {
+		return refusal(stepexec.ExitInit, "rmdir failed")
+	}
+	return 0
 }
 
 func errno(err error) string {

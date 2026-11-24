@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -14,8 +15,8 @@ import (
 // then the real program. envFile may be "" (the program gets an empty
 // environment). The helper's own environment is never passed on, so what
 // the caller puts in the helper's Env does not matter.
-func Wrap(helper, envFile, workdir string, argv []string) []string {
-	out := []string{helper}
+func Wrap(helper string, uid int, envFile, workdir string, argv []string) []string {
+	out := []string{helper, "--uid", strconv.Itoa(uid)}
 	if envFile != "" {
 		out = append(out, "--env-file", envFile)
 	}

@@ -26,10 +26,13 @@ import (
 )
 
 const (
-	// StepUID and StepGID are what an organization's step runs as (user
-	// wfxstep). Compiled in; never read from anywhere.
-	StepUID = 10002
-	StepGID = 10002
+	// UIDMin..UIDMax is the compiled range an organization run's uid comes
+	// from: one uid per run (gid the same number), so one run can neither
+	// read nor signal another. The helper takes the uid as an argument and
+	// refuses anything outside this range — root, the server (10001) and
+	// every system user included. No passwd entry is needed: ids are numbers.
+	UIDMin = 20000
+	UIDMax = 29999
 	// CallerUID is the server (user wfx). The helper refuses any other real
 	// uid; its file mode (root:wfx 4750) already keeps everyone else out.
 	CallerUID = 10001
@@ -37,14 +40,13 @@ const (
 	// StepRoot holds every organization run's directory. It is NOT under
 	// /data (0700, the server's: the secrets key, sqlite, every
 	// default-tenant run), so a step can reach its own run and nothing of the
-	// server's. root:wfxstep 0730: a step may create and enter, never list.
+	// server's. root:root 0711: anyone may enter, nobody but root (the
+	// helper's --init and --rmdir) may create, rename or remove an entry —
+	// so no run can swap its directory, or another's, for a link.
 	StepRoot = "/var/lib/wfx-steps"
-	// ShareRoot holds what the SERVER makes for an organization's step — its
-	// story files and data files — owned by the server, group wfxstep,
-	// 2750: the step user reads them (and writes the story files' contents)
-	// but can never create, rename or replace an entry, so nothing the
-	// server writes or reads there can be swapped for a link.
-	ShareRoot = "/var/lib/wfx-stepshare"
+	// TmpName is the run's own temp dir inside its run directory (0700, the
+	// run's uid): TMPDIR, TMP and TEMP point there.
+	TmpName = ".tmp"
 	// HelperPath is where the image installs the helper (root:wfx 4750).
 	HelperPath = "/usr/local/libexec/wfx-stepexec"
 	// MaxEnvBytes caps the env file.
@@ -63,21 +65,22 @@ const (
 	ExitEnvFile          = 213 // env file: not a regular file, not the caller's, group/other bits, links
 	ExitEnvEntry         = 214 // env file: a malformed entry, or too large
 	ExitWorkdir          = 215 // work dir: relative, not a directory, or outside StepRoot
-	ExitWorkdirOwner     = 216 // work dir: the run directory is not owned by StepUID
+	ExitWorkdirOwner     = 216 // work dir: the run directory is not owned by the run uid
 	ExitTargetRelative   = 217 // target: not an absolute path
 	ExitTargetNotAllowed = 218 // target: not in the compiled-in allowlist
 	ExitTargetSymlink    = 219 // target: a symlink that resolves outside the allowlist
 	ExitDropGroups       = 220 // setgroups([]) failed
 	ExitDropGID          = 221 // setgid failed
 	ExitDropUID          = 222 // setuid failed
-	ExitVerify           = 223 // after the drop: an id is not StepUID/GID, groups not empty, or root came back
+	ExitVerify           = 223 // after the drop: an id is not the run uid/gid, groups not empty, or root came back
 	ExitNoNewPrivs       = 224 // PR_SET_NO_NEW_PRIVS failed or did not stick
 	ExitCloseFDs         = 225 // could not mark fds above 2 close-on-exec
-	ExitChdir            = 226 // chdir into the work dir failed (as StepUID)
+	ExitChdir            = 226 // chdir into the work dir failed (as the run uid)
 	ExitExec             = 227 // execve failed
 	ExitSpawn            = 228 // the supervisor could not start the dropped child
 	ExitInit             = 229 // --init: bad name, or the run directory could not be made
 	ExitParentGone       = 230 // the server died before the step started
+	ExitUID              = 231 // --uid missing, malformed, or outside UIDMin..UIDMax
 )
 
 // Reason names an exit code, for the server's error message. It never
@@ -120,6 +123,8 @@ func Reason(code int) string {
 		return "the run directory could not be created"
 	case ExitParentGone:
 		return "the server went away before the step started"
+	case ExitUID:
+		return "the run's uid is not one a step may run as"
 	}
 	return ""
 }
@@ -139,16 +144,24 @@ func refuse(code int, format string, args ...any) *Refusal {
 	return &Refusal{Code: code, Msg: fmt.Sprintf(format, args...)}
 }
 
-// Request is a parsed command line.
+// Request is a parsed command line. Every form names the run's uid.
 //
-//	wfx-stepexec --init <name>
-//	wfx-stepexec [--env-file <path>] --workdir <dir> -- <absolute program> [args...]
+//	wfx-stepexec --uid <n> --init <name>     make StepRoot/<name>, 0700, owned by n
+//	wfx-stepexec --uid <n> --rmdir <name>    remove StepRoot/<name> once empty, if n's
+//	wfx-stepexec --uid <n> --kill            kill every process of uid n
+//	wfx-stepexec --uid <n> [--env-file <path>] --workdir <dir> -- <absolute program> [args...]
 //
 // --workdir . is the directory the helper was started in, held to the same
 // rule (CheckWorkdir) once resolved.
 type Request struct {
-	// Init, when set, creates StepRoot/<Init> as the step user and exits.
-	Init    string
+	// UID is the run's uid (and gid), in UIDMin..UIDMax.
+	UID int
+	// Init, when set, creates StepRoot/<Init> for UID and exits.
+	Init string
+	// Rmdir, when set, removes the (empty) StepRoot/<Rmdir> of UID.
+	Rmdir string
+	// Kill kills every process of UID and exits.
+	Kill    bool
 	EnvFile string
 	Workdir string
 	// Argv is the program and its arguments, Argv[0] the program as given.
@@ -171,6 +184,23 @@ func Parse(args []string) (Request, error) {
 		}
 		var err error
 		switch a {
+		case "--uid":
+			if r.UID != 0 {
+				return r, refuse(ExitUsage, "--uid given twice")
+			}
+			var v string
+			if v, err = val(); err == nil {
+				if r.UID, err = ParseUID(v); err != nil {
+					return r, err
+				}
+			}
+		case "--rmdir":
+			if r.Rmdir != "" {
+				return r, refuse(ExitUsage, "--rmdir given twice")
+			}
+			r.Rmdir, err = val()
+		case "--kill":
+			r.Kill = true
 		case "--init":
 			if r.Init != "" {
 				return r, refuse(ExitUsage, "--init given twice")
@@ -196,11 +226,23 @@ func Parse(args []string) (Request, error) {
 			return r, err
 		}
 	}
-	if r.Init != "" {
-		if r.EnvFile != "" || r.Workdir != "" || r.Argv != nil {
-			return r, refuse(ExitUsage, "--init takes nothing else")
+	if r.UID == 0 {
+		return r, refuse(ExitUID, "--uid is required")
+	}
+	modes := 0
+	for _, on := range []bool{r.Init != "", r.Rmdir != "", r.Kill} {
+		if on {
+			modes++
 		}
-		if !ValidRunName(r.Init) {
+	}
+	if modes > 1 {
+		return r, refuse(ExitUsage, "--init, --rmdir and --kill are separate")
+	}
+	if modes == 1 {
+		if r.EnvFile != "" || r.Workdir != "" || r.Argv != nil {
+			return r, refuse(ExitUsage, "--init, --rmdir and --kill take nothing else")
+		}
+		if name := r.Init + r.Rmdir; !r.Kill && !ValidRunName(name) {
 			return r, refuse(ExitInit, "not a run directory name")
 		}
 		return r, nil
@@ -213,6 +255,29 @@ func Parse(args []string) (Request, error) {
 	}
 	return r, nil
 }
+
+// ParseUID reads a run uid: plain decimal digits, no sign, no leading zero,
+// inside UIDMin..UIDMax. Root, the server and every system or login user
+// are outside the range and refused.
+func ParseUID(v string) (int, error) {
+	if v == "" || len(v) > 5 || v[0] == '0' {
+		return 0, refuse(ExitUID, "uid %q is not a run uid", v)
+	}
+	n := 0
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return 0, refuse(ExitUID, "uid %q is not a run uid", v)
+		}
+		n = n*10 + int(c-'0')
+	}
+	if !ValidUID(n) {
+		return 0, refuse(ExitUID, "uid %d is outside %d..%d", n, UIDMin, UIDMax)
+	}
+	return n, nil
+}
+
+// ValidUID says whether n is a run uid.
+func ValidUID(n int) bool { return n >= UIDMin && n <= UIDMax }
 
 // ValidRunName is a run directory's name: one path element, no dots at the
 // front, nothing a shell or a path would read specially.
@@ -352,9 +417,9 @@ func CheckTarget(target string, resolve Resolver) (string, error) {
 
 // CheckWorkdir decides the directory the step starts in: an absolute path
 // that resolves (symlinks included) to StepRoot/<run>[/...], where the run
-// directory itself is a real directory owned by StepUID — created by the
-// step user through --init, never by the server. Returns the resolved path.
-func CheckWorkdir(dir string, root string, resolve Resolver, lstat Stat) (string, error) {
+// directory itself is a real directory owned by the run's uid — made by
+// --init for that uid, never by the server. Returns the resolved path.
+func CheckWorkdir(dir string, root string, uid int, resolve Resolver, lstat Stat) (string, error) {
 	if !filepath.IsAbs(dir) {
 		return "", refuse(ExitWorkdir, "work dir is not absolute")
 	}
@@ -372,8 +437,8 @@ func CheckWorkdir(dir string, root string, resolve Resolver, lstat Stat) (string
 	if err != nil || fi.Symlink || !fi.Dir {
 		return "", refuse(ExitWorkdir, "run directory is not a directory")
 	}
-	if fi.UID != StepUID {
-		return "", refuse(ExitWorkdirOwner, "run directory is owned by uid %d, not %d", fi.UID, StepUID)
+	if !ValidUID(uid) || fi.UID != uid {
+		return "", refuse(ExitWorkdirOwner, "run directory is owned by uid %d, not %d", fi.UID, uid)
 	}
 	if fi.Mode&0o002 != 0 {
 		return "", refuse(ExitWorkdirOwner, "run directory is world-writable")

@@ -22,40 +22,70 @@ func code(t *testing.T, err error) int {
 }
 
 func TestParse(t *testing.T) {
-	ok := []string{"--env-file", "/x/e", "--workdir", "/w", "--", "/bin/bash", "-c", "id"}
+	ok := []string{"--uid", "20001", "--env-file", "/x/e", "--workdir", "/w", "--", "/bin/bash", "-c", "id"}
 	r, err := Parse(ok)
-	if err != nil || r.EnvFile != "/x/e" || r.Workdir != "/w" || strings.Join(r.Argv, " ") != "/bin/bash -c id" {
+	if err != nil || r.UID != 20001 || r.EnvFile != "/x/e" || r.Workdir != "/w" || strings.Join(r.Argv, " ") != "/bin/bash -c id" {
 		t.Fatalf("parse: %+v %v", r, err)
 	}
 	// Everything after -- is the program's, flags included.
-	r, err = Parse([]string{"--workdir", "/w", "--", "/bin/sh", "--workdir", "--uid", "0"})
-	if err != nil || len(r.Argv) != 4 {
+	r, err = Parse([]string{"--uid", "29999", "--workdir", "/w", "--", "/bin/sh", "--workdir", "--uid", "0"})
+	if err != nil || len(r.Argv) != 4 || r.UID != 29999 {
 		t.Fatalf("after --: %+v %v", r, err)
 	}
-	if r, err := Parse([]string{"--init", "run-1"}); err != nil || r.Init != "run-1" {
+	if r, err := Parse([]string{"--uid", "20000", "--init", "run-1"}); err != nil || r.Init != "run-1" || r.UID != 20000 {
 		t.Fatalf("init: %+v %v", r, err)
 	}
+	if r, err := Parse([]string{"--uid", "20000", "--rmdir", "run-1"}); err != nil || r.Rmdir != "run-1" {
+		t.Fatalf("rmdir: %+v %v", r, err)
+	}
+	if r, err := Parse([]string{"--kill", "--uid", "25000"}); err != nil || !r.Kill || r.UID != 25000 {
+		t.Fatalf("kill: %+v %v", r, err)
+	}
+	run := func(uid string) []string { return []string{"--uid", uid, "--workdir", "/w", "--", "/bin/sh"} }
 	cases := []struct {
 		args []string
 		want int
 	}{
-		// There is no flag that names a user: each spelling is just unknown.
-		{[]string{"--uid", "0", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
-		{[]string{"--user", "root", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
-		{[]string{"--gid=0", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
-		{[]string{"-u", "10001", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
-		{[]string{"/bin/sh"}, ExitUsage},               // no --
-		{[]string{"--workdir", "/w"}, ExitUsage},       // no program
-		{[]string{"--workdir", "/w", "--"}, ExitUsage}, // no program
-		{[]string{"--", "/bin/sh"}, ExitUsage},         // no workdir
-		{[]string{"--workdir"}, ExitUsage},             // no value
-		{[]string{"--workdir", "/a", "--workdir", "/b", "--", "/bin/sh"}, ExitUsage},
-		{[]string{"--env-file", "/a", "--env-file", "/b", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
-		{[]string{"--init", "r", "--workdir", "/w"}, ExitUsage},
-		{[]string{"--init", "../etc"}, ExitInit},
-		{[]string{"--init", "a/b"}, ExitInit},
-		{[]string{"--init", ".hidden"}, ExitInit},
-		{[]string{"--init", "-rf"}, ExitInit},
+		// The uid: only the compiled range, spelled plainly.
+		{run("0"), ExitUID},
+		{run("10001"), ExitUID},
+		{run("10002"), ExitUID},
+		{run("19999"), ExitUID},
+		{run("30000"), ExitUID},
+		{run("-1"), ExitUID},
+		{run("+20000"), ExitUID},
+		{run("020000"), ExitUID},
+		{run(" 20000"), ExitUID},
+		{run("20000 "), ExitUID},
+		{run("2e4"), ExitUID},
+		{run("0x4e20"), ExitUID},
+		{run("4294967296"), ExitUID}, // wraps to 0 in 32 bits
+		{run("4294987296"), ExitUID}, // wraps to 20000 in 32 bits
+		{run("root"), ExitUID},
+		{[]string{"--workdir", "/w", "--", "/bin/sh"}, ExitUID}, // no uid at all
+		{[]string{"--uid", "20000", "--uid", "20001", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--uid=20000", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		// No other spelling names a user.
+		{[]string{"--uid", "20000", "--user", "root", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--uid", "20000", "--gid", "0", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--uid", "20000", "-u", "10001", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--uid", "20000", "/bin/sh"}, ExitUsage},               // no --
+		{[]string{"--uid", "20000", "--workdir", "/w"}, ExitUsage},       // no program
+		{[]string{"--uid", "20000", "--workdir", "/w", "--"}, ExitUsage}, // no program
+		{[]string{"--uid", "20000", "--", "/bin/sh"}, ExitUsage},         // no workdir
+		{[]string{"--uid", "20000", "--workdir"}, ExitUsage},             // no value
+		{[]string{"--uid", "20000", "--workdir", "/a", "--workdir", "/b", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--uid", "20000", "--env-file", "/a", "--env-file", "/b", "--workdir", "/w", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--uid", "20000", "--init", "r", "--workdir", "/w"}, ExitUsage},
+		{[]string{"--uid", "20000", "--init", "r", "--kill"}, ExitUsage},
+		{[]string{"--uid", "20000", "--kill", "--", "/bin/sh"}, ExitUsage},
+		{[]string{"--uid", "20000", "--init", "../etc"}, ExitInit},
+		{[]string{"--uid", "20000", "--init", "a/b"}, ExitInit},
+		{[]string{"--uid", "20000", "--init", ".hidden"}, ExitInit},
+		{[]string{"--uid", "20000", "--init", "-rf"}, ExitInit},
+		{[]string{"--uid", "20000", "--rmdir", ".."}, ExitInit},
+		{[]string{"--uid", "0", "--kill"}, ExitUID},
+		{[]string{"--uid", "10001", "--init", "r"}, ExitUID},
 	}
 	for _, c := range cases {
 		if _, err := Parse(c.args); code(t, err) != c.want {
@@ -129,7 +159,7 @@ func TestCheckEnvFile(t *testing.T) {
 		"symlink":        {UID: CallerUID, Mode: 0o600, Symlink: true, Nlink: 1},
 		"fifo/device":    {UID: CallerUID, Mode: 0o600, Nlink: 1},
 		"root's file":    {UID: 0, Mode: 0o600, Regular: true, Nlink: 1},
-		"step's file":    {UID: StepUID, Mode: 0o600, Regular: true, Nlink: 1},
+		"a run's file":   {UID: UIDMin, Mode: 0o600, Regular: true, Nlink: 1},
 		"group-read":     {UID: CallerUID, Mode: 0o640, Regular: true, Nlink: 1},
 		"world-read":     {UID: CallerUID, Mode: 0o604, Regular: true, Nlink: 1},
 		"hard-linked":    {UID: CallerUID, Mode: 0o600, Regular: true, Nlink: 2},
@@ -250,12 +280,12 @@ func TestCheckWorkdir(t *testing.T) {
 		},
 		infos: map[string]FileInfo{
 			root:              {Dir: true, UID: 0},
-			root + "/r1":      {Dir: true, UID: StepUID, Mode: 0o2770},
-			root + "/r1/repo": {Dir: true, UID: StepUID},
-			root + "/r1/file": {Regular: true, UID: StepUID},
+			root + "/r1":      {Dir: true, UID: 20001, Mode: 0o2770},
+			root + "/r1/repo": {Dir: true, UID: 20001},
+			root + "/r1/file": {Regular: true, UID: 20001},
 			root + "/r2":      {Dir: true, UID: CallerUID, Mode: 0o2770}, // made by the server
-			root + "/r2/repo": {Dir: true, UID: StepUID},
-			root + "/r3":      {Dir: true, UID: StepUID, Mode: 0o2777}, // world-writable
+			root + "/r2/repo": {Dir: true, UID: 20001},
+			root + "/r3":      {Dir: true, UID: 20001, Mode: 0o2777}, // world-writable
 			root + "/r4":      {Dir: true, UID: 0},
 			"/data":           {Dir: true, UID: CallerUID},
 			"/tmp":            {Dir: true, UID: 0},
@@ -266,7 +296,7 @@ func TestCheckWorkdir(t *testing.T) {
 		{root + "/r1/repo", root + "/r1/repo"},
 		{"/data/runs/r1/repo", root + "/r1/repo"},
 	} {
-		got, err := CheckWorkdir(ok.in, root, fs.resolve, fs.lstat)
+		got, err := CheckWorkdir(ok.in, root, 20001, fs.resolve, fs.lstat)
 		if err != nil || got != ok.want {
 			t.Errorf("CheckWorkdir(%q) = %q, %v", ok.in, got, err)
 		}
@@ -287,7 +317,7 @@ func TestCheckWorkdir(t *testing.T) {
 		{root + "/r3", ExitWorkdirOwner},
 		{root + "/r4", ExitWorkdirOwner},
 	} {
-		if _, err := CheckWorkdir(bad.in, root, fs.resolve, fs.lstat); code(t, err) != bad.want {
+		if _, err := CheckWorkdir(bad.in, root, 20001, fs.resolve, fs.lstat); code(t, err) != bad.want {
 			t.Errorf("CheckWorkdir(%q) = %v, want exit %d", bad.in, err, bad.want)
 		}
 	}
@@ -305,8 +335,8 @@ func TestCheckWorkdirOnARealSymlinkedTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	root, _ = filepath.EvalSymlinks(root)
-	_, err := CheckWorkdir(filepath.Join(root, "r", "out"), root, filepath.EvalSymlinks,
-		func(string) (FileInfo, error) { return FileInfo{Dir: true, UID: StepUID}, nil })
+	_, err := CheckWorkdir(filepath.Join(root, "r", "out"), root, 20001, filepath.EvalSymlinks,
+		func(string) (FileInfo, error) { return FileInfo{Dir: true, UID: 20001}, nil })
 	if code(t, err) != ExitWorkdir {
 		t.Fatalf("symlink out of the root: %v", err)
 	}
@@ -338,8 +368,8 @@ func TestExitCodesAreDistinct(t *testing.T) {
 }
 
 func TestWrapAndEnvFile(t *testing.T) {
-	got := Wrap(HelperPath, "/data/x.env", "/var/lib/wfx-steps/r", []string{"/bin/bash", "-c", "id"})
-	want := HelperPath + " --env-file /data/x.env --workdir /var/lib/wfx-steps/r -- /bin/bash -c id"
+	got := Wrap(HelperPath, 20001, "/data/x.env", "/var/lib/wfx-steps/r", []string{"/bin/bash", "-c", "id"})
+	want := HelperPath + " --uid 20001 --env-file /data/x.env --workdir /var/lib/wfx-steps/r -- /bin/bash -c id"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("Wrap = %q", got)
 	}
@@ -391,7 +421,7 @@ func TestCheckHelperInfo(t *testing.T) {
 		"group-writable":      func(h *helperInfo) { h.mode = fs.ModeSetuid | 0o770 },
 		"owned by the server": func(h *helperInfo) { h.uid = CallerUID },
 		"group root":          func(h *helperInfo) { h.gid = 0 },
-		"group step user":     func(h *helperInfo) { h.gid = StepGID },
+		"group a run's":       func(h *helperInfo) { h.gid = UIDMin },
 		"not a file":          func(h *helperInfo) { h.regular = false },
 	}
 	for name, mut := range bad {
