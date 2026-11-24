@@ -66,6 +66,8 @@ func (e *Engine) followCallHead(ctx context.Context, runID uuid.UUID, step *work
 func dirPrint(dir string) string {
 	h := sha256.New()
 	var names []string
+	// Lstat-based: a symlink is fingerprinted as itself, never followed, and
+	// nothing but a regular file is read (readStepFile).
 	_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
 		if err == nil && !info.IsDir() {
 			names = append(names, p)
@@ -74,7 +76,12 @@ func dirPrint(dir string) string {
 	})
 	sort.Strings(names)
 	for _, p := range names {
-		b, _ := os.ReadFile(p)
+		b, ok := readStepFile(p, 64<<20)
+		if !ok {
+			if t, err := os.Readlink(p); err == nil {
+				b = []byte("symlink:" + t)
+			}
+		}
 		rel, _ := filepath.Rel(dir, p)
 		fmt.Fprintf(h, "%d:%s%d:", len(rel), rel, len(b))
 		h.Write(b)

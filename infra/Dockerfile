@@ -31,7 +31,8 @@ RUN BI=github.com/muthuishere/wfnexus/apps/api/internal/buildinfo \
  && LDF="-s -w -X $BI.Version=$VERSION -X $BI.Commit=$COMMIT -X $BI.Date=$DATE" \
  && go build -trimpath -ldflags="$LDF" -o /out/wfx-server . \
  && go build -trimpath -ldflags="$LDF" -o /out/wfx ./cmd/wfx \
- && go build -trimpath -ldflags="$LDF" -o /out/wfx-runner ./cmd/wfx-runner
+ && go build -trimpath -ldflags="$LDF" -o /out/wfx-runner ./cmd/wfx-runner \
+ && go build -trimpath -ldflags="$LDF" -o /out/wfx-stepexec ./cmd/wfx-stepexec
 
 # ---- what actually ships --------------------------------------------------
 FROM alpine:3.21
@@ -41,6 +42,14 @@ FROM alpine:3.21
 # binary, so it is baked here rather than carried.
 RUN apk add --no-cache git bash curl ca-certificates tzdata nodejs npm python3 \
  && adduser -D -u 10001 wfx
+# An organization's steps run as wfxstep (10002), never as the server (wfx,
+# 10001): run as the server, a step reads /proc/<server>/environ, the
+# secrets key and the database. No login shell, no home. wfx is in its group,
+# which is how the server reads a step's results and removes its files.
+# (docs/step-user.md; apps/api/internal/stepexec)
+RUN addgroup -g 10002 wfxstep \
+ && adduser -D -H -h /nonexistent -s /sbin/nologin -u 10002 -G wfxstep wfxstep \
+ && addgroup wfx wfxstep
 
 # opencode, so the default provider (opencode) runs IN this container. Its
 # free models (opencode Zen, `wfx models opencode-acp --free`) need no key and
@@ -104,7 +113,20 @@ ENV WFX_MODE=server \
 # The opencode dirs exist in the image and belong to wfx, so a named volume
 # mounted over them inherits that ownership instead of arriving root-owned.
 RUN mkdir -p /data /home/wfx/.local/share/opencode /home/wfx/.config/opencode /home/wfx/.claude \
- && chown -R wfx /data /app /home/wfx
+ && chown -R wfx /data /app /home/wfx \
+ && chmod 0700 /data
+# The step user's side (stepexec): the setuid helper only the server's group
+# may run, and the root of every organization run directory — enter and
+# create, never list. The server refuses organization steps when /data is
+# readable by the step user, or the helper is not exactly this.
+COPY --from=api /out/wfx-stepexec /usr/local/libexec/wfx-stepexec
+RUN chown root:wfx /usr/local/libexec/wfx-stepexec \
+ && chmod 4750 /usr/local/libexec/wfx-stepexec \
+ && mkdir -p /var/lib/wfx-steps \
+ && chown root:wfxstep /var/lib/wfx-steps \
+ && chmod 0730 /var/lib/wfx-steps \
+ && chmod 0711 /home/wfx /home/wfx/.local /home/wfx/.local/share \
+ && chmod 0700 /home/wfx/.claude /home/wfx/.config /home/wfx/.local/share/opencode
 USER wfx
 EXPOSE 8090
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s \

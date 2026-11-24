@@ -49,7 +49,10 @@ const (
 	EnvState       = "WFX_STATE"
 
 	maxSummaryBytes = 64 << 10
-	maxOutcomeLen   = 300
+	// maxStoryRead is how much of a story file is read at all, well above
+	// what is kept, so the scrub still sees every secret before the cut.
+	maxStoryRead  = 1 << 20
+	maxOutcomeLen = 300
 )
 
 // Verdicts are the words an outcome line may start with.
@@ -61,10 +64,23 @@ type storyFiles struct {
 	summary, outcome, state string
 }
 
-func newStoryFiles() (*storyFiles, error) {
-	dir, err := os.MkdirTemp("", "wfx-story-")
+// newStoryFiles makes a step's story files: in the machine's temp dir, or,
+// for an organization's step, in its run directory (runDir), group-writable
+// so the step user can write them (stepuid.go).
+func newStoryFiles(runDir string) (*storyFiles, error) {
+	var dir string
+	var err error
+	if runDir != "" {
+		dir, err = sharedTemp(runDir, ".wfx-story-")
+	} else {
+		dir, err = os.MkdirTemp("", "wfx-story-")
+	}
 	if err != nil {
 		return nil, err
+	}
+	mode := os.FileMode(0o600)
+	if runDir != "" {
+		mode = 0o660
 	}
 	f := &storyFiles{
 		dir:     dir,
@@ -74,7 +90,10 @@ func newStoryFiles() (*storyFiles, error) {
 	}
 	// Created empty so `>>` and `cat` both work from the first line.
 	for _, p := range []string{f.summary, f.outcome, f.state} {
-		if err := os.WriteFile(p, nil, 0o600); err != nil {
+		if err := os.WriteFile(p, nil, mode); err == nil {
+			err = os.Chmod(p, mode)
+		}
+		if err != nil {
 			os.RemoveAll(dir)
 			return nil, err
 		}
@@ -90,9 +109,13 @@ func (f *storyFiles) close() { os.RemoveAll(f.dir) }
 
 // readCapped reads a step's story file, scrubbed of the run's secrets BEFORE
 // it is cut to n bytes, so a cut cannot leave half a secret behind.
+//
+// The step may have replaced the file with a symlink to something only the
+// server can read, or with a fifo: it is read without following a link, as
+// a regular file only, and at most maxStoryRead bytes (readStepFile).
 func readCapped(path string, n int, secrets []secretValue) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
+	b, ok := readStepFile(path, maxStoryRead)
+	if !ok {
 		return ""
 	}
 	return clip(string(b), n, secrets, func(int) string { return summaryCutMarker })

@@ -225,7 +225,7 @@ func TestAnACPEntryWithACommandStillSpeaksACP(t *testing.T) {
 		{Name: "acp-cmd", Kind: catalog.KindACP, Command: []string{"myacp", "acp"}, TimeoutSec: 900},
 		{Name: "acp-preset", Kind: catalog.KindACP, Preset: "devin", TimeoutSec: 900},
 	} {
-		agent, closeFn, err := localAgent(p, "m", t.TempDir(), nil)
+		agent, closeFn, err := localAgent(p, "m", t.TempDir(), nil, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", p.Name, err)
 		}
@@ -239,7 +239,7 @@ func TestAnACPEntryWithACommandStillSpeaksACP(t *testing.T) {
 	// must not steal the path ADR 0016 calls the real mechanism.
 	agent, _, err := localAgent(
 		catalog.Provider{Name: "any-cli", Kind: catalog.KindCLI, Command: []string{"mycli", "-p", "{{prompt}}"}},
-		"m", t.TempDir(), nil)
+		"m", t.TempDir(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

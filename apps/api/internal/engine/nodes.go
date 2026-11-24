@@ -13,6 +13,7 @@ import (
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/model"
 	"github.com/muthuishere/wfnexus/apps/api/internal/shell"
+	"github.com/muthuishere/wfnexus/apps/api/internal/stepexec"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
 )
 
@@ -83,9 +84,32 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 	if err != nil {
 		return nil, err
 	}
+	// An organization's step starts from the allowlist, not this process's
+	// environment, and its provider keys are the project's own or nothing
+	// (byok.go). It also runs as the step user, in its run directory
+	// (stepuid.go) — or not at all. Everyone else: as before.
+	keys, err := e.keysFor(ctx, e.projectOfRun(ctx, runID))
+	if err != nil {
+		return nil, fmt.Errorf("step %s: %w", step.ID, err)
+	}
+	var org *orgExec
+	runDir := ""
+	if keys.isolated {
+		if org, err = e.orgExec(); err != nil {
+			return nil, fmt.Errorf("step %s: %w", step.ID, err)
+		}
+		if runDir = orgDirOf(data.WorkDir); runDir == "" {
+			return nil, fmt.Errorf("step %s: an organization's step runs only in its own run directory under %s", step.ID, stepexec.StepRoot)
+		}
+	}
 	dataDir := ""
 	if len(rt.Data) > 0 {
-		if dataDir, err = os.MkdirTemp("", "wfx-data-"); err != nil {
+		if runDir != "" {
+			dataDir, err = sharedTemp(runDir, ".wfx-data-")
+		} else {
+			dataDir, err = os.MkdirTemp("", "wfx-data-")
+		}
+		if err != nil {
 			return nil, fmt.Errorf("step %s: %w", step.ID, err)
 		}
 		defer os.RemoveAll(dataDir)
@@ -94,21 +118,29 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 	if err != nil {
 		return nil, fmt.Errorf("step %s: %w", step.ID, err)
 	}
-	argv := sh.Command(script)
-	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	if data.WorkDir != "" {
-		c.Dir = data.WorkDir
+	if runDir != "" && dataDir != "" {
+		// written 0600 by the server: the step user reads them by group
+		ents, _ := os.ReadDir(dataDir)
+		for _, ent := range ents {
+			_ = os.Chmod(filepath.Join(dataDir, ent.Name()), 0o640)
+		}
 	}
+	argv := sh.Command(script)
+	cwd := data.WorkDir
 	// A module command's step runs in its own call directory, so two calls
 	// running at once never share their in.* files. It is under the run's
 	// own directory, not the checkout, so nothing there is ever committed.
 	callDir := ""
 	if step.Module != "" && e.cfg.WorkDir != "" {
 		callDir = filepath.Join(e.cfg.WorkDir, runID.String(), "calls", CallKey(step.ID))
-		if err := os.MkdirAll(callDir, 0o700); err != nil {
+		mkCall := func() error { return os.MkdirAll(callDir, 0o700) }
+		if runDir != "" {
+			mkCall = func() error { return sharedDir(callDir) }
+		}
+		if err := mkCall(); err != nil {
 			return nil, fmt.Errorf("step %s: call directory: %w", step.ID, err)
 		}
-		c.Dir = callDir
+		cwd = callDir
 		if e.testHookBeforeCallStep != nil {
 			e.testHookBeforeCallStep(step, callDir)
 		}
@@ -140,7 +172,7 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 		stepEnv = append(stepEnv, "WFX_MODULE_PROFILE="+prof)
 	}
 	// The step's story files (story.go): summary, outcome, state.
-	story, err := newStoryFiles()
+	story, err := newStoryFiles(runDir)
 	if err != nil {
 		return nil, fmt.Errorf("step %s: story files: %w", step.ID, err)
 	}
@@ -148,18 +180,27 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 	for k, v := range story.env() {
 		stepEnv = append(stepEnv, k+"="+v)
 	}
-	// An organization's step starts from the allowlist, not this process's
-	// environment, and its provider keys are the project's own or nothing
-	// (byok.go). Everyone else: as before.
-	keys, err := e.keysFor(ctx, e.projectOfRun(ctx, runID))
-	if err != nil {
-		return nil, fmt.Errorf("step %s: %w", step.ID, err)
-	}
 	base := os.Environ()
 	if keys.isolated {
 		base = orgBaseEnv(data.WorkDir)
 	}
-	c.Env = append(append(append(base, stepEnv...), dataEnv...), e.isolationEnv(keys)...)
+	procEnv := append(append(append(base, stepEnv...), dataEnv...), e.isolationEnv(keys)...)
+	var c *exec.Cmd
+	if org != nil {
+		// The whole environment goes to the helper in a private file; the
+		// helper's own environment is empty and the step gets only this.
+		var drop func()
+		if c, drop, err = org.command(ctx, cwd, argv, procEnv); err != nil {
+			return nil, fmt.Errorf("step %s: %w", step.ID, err)
+		}
+		defer drop()
+	} else {
+		c = exec.CommandContext(ctx, argv[0], argv[1:]...)
+		c.Env = procEnv
+		if cwd != "" {
+			c.Dir = cwd
+		}
+	}
 	var stdout, stderr strings.Builder
 	c.Stdout, c.Stderr = &stdout, &stderr
 	runErr := c.Run()
@@ -171,6 +212,12 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 		} else {
 			// could not start at all — a platform fault, not the command's verdict
 			return nil, fmt.Errorf("could not run %q: %w", cmd, runErr)
+		}
+		if org != nil {
+			if r := helperRefused(runErr, stderr.String()); r != nil {
+				// the step never started: the helper said no, and why
+				return nil, fmt.Errorf("step %s: %w", step.ID, r)
+			}
 		}
 	}
 	// Scrubbed as text BEFORE it is shortened (clip): a cut can fall inside a

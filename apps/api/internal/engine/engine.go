@@ -1421,6 +1421,11 @@ func withRepoDefault(input map[string]any, repoDir string) map[string]any {
 // prepareWorkspace returns the repo directory for this run: input.repo_path is
 // used as-is; input.repo_url is cloned once under the runtime dir.
 func (e *Engine) prepareWorkspace(ctx context.Context, runID uuid.UUID, input map[string]any) (string, error) {
+	// An organization's run works in a directory of the step user's, outside
+	// /data, made by that user (stepuid.go).
+	if e.runIsolated(ctx, runID) {
+		return e.prepareOrgWorkspace(ctx, runID, input)
+	}
 	if p, _ := input["repo_path"].(string); p != "" {
 		if _, err := os.Stat(p); err != nil {
 			return "", err
@@ -1515,7 +1520,7 @@ func gitRev(ctx context.Context, dir string) string {
 	if dir == "" {
 		return ""
 	}
-	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
+	out, err := gitAt(ctx, dir, "rev-parse", "HEAD").Output()
 	if err != nil {
 		return ""
 	}

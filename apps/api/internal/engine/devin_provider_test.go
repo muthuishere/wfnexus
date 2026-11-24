@@ -12,7 +12,7 @@ import (
 // the CLI in both kinds.
 func TestDevinEntryCarriesModelAndPermissionMode(t *testing.T) {
 	cliEntry := catalog.Provider{Name: "devin", Kind: catalog.KindCLI, Preset: "devin", Model: "swe", PermissionMode: "accept-edits"}
-	ag, _, err := localAgent(cliEntry, "opus", t.TempDir(), nil)
+	ag, _, err := localAgent(cliEntry, "opus", t.TempDir(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -129,13 +128,30 @@ func (e *Engine) runAgent(ctx context.Context, runID uuid.UUID, wfName string, s
 	if err != nil {
 		return stepResult{}, fmt.Errorf("step %s: %w", step.ID, err)
 	}
-	// Sensitive values reach the agent's shell through a 0600 file sourced by
-	// path, never written into the command the tool call records (redact.go).
-	secretPrefix, shellEnv, dropSecrets, err := e.secretEnvFile(runID, step.ID, env, e.redactions.sealedNames(runID))
-	if err != nil {
+	// An organization's `bash` tool runs as the step user (stepuid.go): its
+	// whole environment — the same cascade, resolved — goes to the helper in
+	// a private file, so nothing rides in front of the command and the
+	// server's environment is never inherited.
+	secretPrefix, shellEnv := "", map[string]string{}
+	if keys, err := e.keysFor(ctx, e.projectOfRun(ctx, runID)); err != nil {
 		return stepResult{}, fmt.Errorf("step %s: %w", step.ID, err)
+	} else if keys.isolated {
+		sh, drop, err := e.orgBashShell(workdir, env, keys)
+		if err != nil {
+			return stepResult{}, fmt.Errorf("step %s: %w", step.ID, err)
+		}
+		defer drop()
+		ctx = withOrgShell(ctx, sh)
+	} else {
+		// Sensitive values reach the agent's shell through a 0600 file
+		// sourced by path, never written into the command the tool call
+		// records (redact.go).
+		var dropSecrets func()
+		if secretPrefix, shellEnv, dropSecrets, err = e.secretEnvFile(runID, step.ID, env, e.redactions.sealedNames(runID)); err != nil {
+			return stepResult{}, fmt.Errorf("step %s: %w", step.ID, err)
+		}
+		defer dropSecrets()
 	}
-	defer dropSecrets()
 	hooks := e.hooks(ctx, runID, step.ID, workdir, effectiveTurns(step), shellEnv, secretPrefix)
 
 	// A step runs on its provider; when that provider cannot be reached it
@@ -404,7 +420,18 @@ func (e *Engine) buildToolkit(ctx context.Context, label string, skillNames, too
 			opts.SkillsFilter[s] = true
 		}
 	}
-	opts.Builtins = skills.BuiltinAllowlist(tools)
+	builtins := skills.BuiltinAllowlist(tools)
+	// An organization's step: `bash` runs as the step user and the file
+	// tools are confined to the workspace by canonical path (stepuid.go).
+	// Without that shell an organization's toolkit is not built at all.
+	if sh, ok := orgShellFrom(ctx); ok {
+		builtins.Shell = sh.argv
+		builtins.BaseDir = sh.base
+		builtins.ConfineToBaseDir = true
+	} else if runID, ok := stepRunFrom(ctx); ok && usesBuiltins(tools) && e.runIsolated(ctx, runID) {
+		return nil, fmt.Errorf("%s: an organization's agent tools run only as the step user", label)
+	}
+	opts.Builtins = builtins
 	if len(mcp) > 0 {
 		raw, err := os.ReadFile(e.cfg.McpConfig)
 		if err != nil {
@@ -430,6 +457,17 @@ func (e *Engine) buildToolkit(ctx context.Context, label string, skillNames, too
 		opts.McpConfig = map[string]any{"mcpServers": keep}
 	}
 	return tn.CreateToolkit(ctx, opts)
+}
+
+// usesBuiltins says whether a tool list switches on any of toolnexus's own
+// built-ins (bash, the file tools), which act on this machine.
+func usesBuiltins(tools []string) bool {
+	for _, n := range tools {
+		if !skills.IsPlatformTool(n) {
+			return true
+		}
+	}
+	return false
 }
 
 // hooks stream the agent's activity into the run event log, pin bash to the
@@ -621,8 +659,10 @@ func workspaceDiff(ctx context.Context, workdir, baseRef string) []byte {
 	if from == "" {
 		from = "HEAD"
 	}
-	c := exec.CommandContext(context.WithoutCancel(ctx), "git", "-C", workdir, "diff", from)
-	c.Env = append(os.Environ(), "GIT_PAGER=cat")
+	c := gitAt(context.WithoutCancel(ctx), workdir, "diff", from)
+	if c.Env == nil { // an organization's runs as the step user, with nothing of ours
+		c.Env = append(os.Environ(), "GIT_PAGER=cat")
+	}
 	diff, err := c.Output()
 	if err != nil || len(bytes.TrimSpace(diff)) == 0 {
 		return nil

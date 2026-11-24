@@ -200,6 +200,15 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 		if p.APIKeyEnv != "" && keys.isolated && keys.platform[p.APIKeyEnv] == "" {
 			return resolved{}, keys.missingKey(fmt.Sprintf("provider %q", p.Name), p.APIKeyEnv)
 		}
+		// An organization's agent process runs as the step user, or not at
+		// all (stepuid.go).
+		var org *orgExec
+		if keys.isolated {
+			var err error
+			if org, err = e.orgExec(); err != nil {
+				return resolved{}, fmt.Errorf("step %s: %w", step.ID, err)
+			}
+		}
 		names := e.providerKeyNames()
 		own := make(map[string]string, len(stepEnv))
 		for k, v := range stepEnv {
@@ -216,10 +225,11 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 			return resolved{}, fmt.Errorf("step %s: %w", step.ID, err)
 		}
 		if keys.isolated {
-			// The adapter starts the program with this process's
-			// environment underneath; everything outside the allowlist is
-			// set to nothing first (byok.go).
-			env = append(orgMaskEnv(workdir), env...)
+			// The program's whole environment: the allowlist, then the
+			// step's. It reaches the program through the helper's env file;
+			// the helper process itself gets the masked environment
+			// (wrapCommandAgent, wrapACP).
+			env = append(orgBaseEnv(workdir), env...)
 		}
 		env = append(env, e.isolationEnv(keys)...)
 		// Devin discovers skills natively from <workdir>/.devin/skills, so the
@@ -229,7 +239,7 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 				return resolved{}, fmt.Errorf("step %s: %w", step.ID, err)
 			}
 		}
-		return localProvider(p, step.Model, workdir, env, scrub)
+		return localProvider(p, step.Model, workdir, env, scrub, org)
 	}
 	return resolved{}, fmt.Errorf("provider %q has unknown kind %q", p.Name, p.Kind)
 }
@@ -248,13 +258,13 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 //
 // A step therefore runs on Devin or a local `claude` by naming it, with no API
 // key: the credential is the one the CLI already holds.
-func localProvider(p catalog.Provider, stepModel, workdir string, env []string, scrub func(string) string) (resolved, error) {
+func localProvider(p catalog.Provider, stepModel, workdir string, env []string, scrub func(string) string, org *orgExec) (resolved, error) {
 	model := p.Model
 	if stepModel != "" {
 		model = stepModel
 	}
 
-	agent, closeAgent, err := localAgent(p, model, workdir, env)
+	agent, closeAgent, err := localAgent(p, model, workdir, env, org)
 	if err != nil {
 		return resolved{}, err
 	}
@@ -329,7 +339,31 @@ func acpConfig(p catalog.Provider, model, workdir string, env []string) (agentad
 
 // localAgent builds the backend that executes one turn: a persistent ACP
 // process, or a fresh one-shot command per turn.
-func localAgent(p catalog.Provider, model, workdir string, env []string) (agentadapter.Agent, func(), error) {
+//
+// org, when set, is an organization's step: the process runs as the step
+// user through the helper (stepuid.go).
+func localAgent(p catalog.Provider, model, workdir string, env []string, org *orgExec) (agentadapter.Agent, func(), error) {
+	a, closeAgent, err := buildLocalAgent(p, model, workdir, env, org)
+	if err != nil || org == nil {
+		return a, closeAgent, err
+	}
+	ca, ok := a.(*agentadapter.CommandAgent)
+	if !ok {
+		if _, isACP := a.(*agentadapter.ACPAgent); isACP {
+			return a, closeAgent, nil // wrapped before it was made
+		}
+		closeAgent()
+		return nil, nil, fmt.Errorf("provider %q: this agent cannot run as an organization's step user", p.Name)
+	}
+	drop, err := org.wrapCommandAgent(ca, workdir)
+	if err != nil {
+		closeAgent()
+		return nil, nil, err
+	}
+	return ca, func() { closeAgent(); drop() }, nil
+}
+
+func buildLocalAgent(p catalog.Provider, model, workdir string, env []string, org *orgExec) (agentadapter.Agent, func(), error) {
 	// KIND FIRST, then command. `kind: acp` says the process speaks the Agent
 	// Client Protocol; the command only says which binary to start. Testing
 	// the command first meant an `acp` entry that named its binary was run as
@@ -343,8 +377,14 @@ func localAgent(p catalog.Provider, model, workdir string, env []string) (agenta
 		if err != nil {
 			return nil, nil, err
 		}
+		drop := func() {}
+		if org != nil {
+			if drop, err = org.wrapACP(&cfg, workdir); err != nil {
+				return nil, nil, err
+			}
+		}
 		a := agentadapter.NewACP(cfg)
-		return a, func() { _ = a.Close() }, nil
+		return a, func() { _ = a.Close(); drop() }, nil
 	}
 
 	// An explicit command in the registry wins over a preset: presets are
@@ -375,6 +415,12 @@ func localAgent(p catalog.Provider, model, workdir string, env []string) (agenta
 	case "devin", "":
 		return withEnv(agentadapter.Devin(cli))
 	case "claude":
+		// An organization's step gets the one-shot `claude -p` instead: the
+		// kept-warm process builds its own argv, which the helper cannot be
+		// put in front of.
+		if org != nil {
+			return withEnv(agentadapter.Claude(cli))
+		}
 		// Kept-warm stream-json claude with its own tools, MCP, settings and
 		// slash commands off: toolnexus runs the loop and the tools, claude only
 		// answers. It runs in an empty scratch dir, never the step's checkout,

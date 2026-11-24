@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/muthuishere/wfnexus/apps/api/internal/stepexec"
 )
 
 // A run's checkout (WorkDir/<runID>/worktree or /repo) is ~60-70 MB of the
@@ -103,6 +105,10 @@ func (e *Engine) removeRunDir(runID uuid.UUID) {
 		return
 	}
 	dir := filepath.Join(e.cfg.WorkDir, runID.String())
+	// An organization's run: a symlink to its directory under the step root.
+	if removeOrgRunDir(dir) {
+		return
+	}
 	commons := detachWorktrees(dir)
 	if err := os.RemoveAll(dir); err != nil {
 		log.Printf("engine: run %s: removing %s: %v", runID, dir, err)
@@ -201,7 +207,12 @@ func (e *Engine) SweepRunDirs(ctx context.Context) int {
 	n := 0
 	for _, ent := range entries {
 		id, err := uuid.Parse(ent.Name())
-		if err != nil || !ent.IsDir() {
+		isDir := ent.IsDir()
+		if ent.Type()&fs.ModeSymlink != 0 { // an organization's run (stepuid.go)
+			fi, serr := os.Stat(filepath.Join(e.cfg.WorkDir, ent.Name()))
+			isDir = serr == nil && fi.IsDir()
+		}
+		if err != nil || !isDir {
 			continue // not a run directory
 		}
 		info, err := ent.Info()
@@ -285,7 +296,7 @@ func (e *Engine) runWorkspace(runID uuid.UUID) (string, string) {
 }
 
 func gitOut(dir string, args ...string) (string, error) {
-	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	out, err := gitAt(context.Background(), dir, args...).Output()
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -333,14 +344,14 @@ func (e *Engine) archiveRunDir(ctx context.Context, runID uuid.UUID) error {
 		}
 		m.Branch, _ = gitOut(ws, "rev-parse", "--abbrev-ref", "HEAD")
 		if m.BaseSHA != "" {
-			p, err := exec.Command("git", "-C", ws, "diff", "--binary", m.BaseSHA).Output()
+			p, err := gitAt(ctx, ws, "diff", "--binary", m.BaseSHA).Output()
 			if err != nil {
 				return fmt.Errorf("git diff: %w", err)
 			}
 			patch = p
 		}
 		list := func(args ...string) []string {
-			out, _ := exec.Command("git", append([]string{"-C", ws}, args...)...).Output()
+			out, _ := gitAt(ctx, ws, args...).Output()
 			var r []string
 			for _, s := range strings.Split(string(out), "\x00") {
 				if s != "" {
@@ -469,11 +480,17 @@ func tarBytes(tw *tar.Writer, name string, b []byte) error {
 }
 
 func tarFile(tw *tar.Writer, name, full string, fi os.FileInfo) error {
-	f, err := os.Open(full)
+	// Opened without following a symlink, and only a regular file: a step
+	// that swaps the file for a link to the server's secrets between the
+	// Lstat and here gets nothing archived (stepfile_*.go).
+	f, err := openNoFollow(full)
 	if err != nil {
-		return nil // vanished: not worth failing the archive
+		return nil // vanished or swapped: not worth failing the archive
 	}
 	defer f.Close()
+	if fi, err = f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
 	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: int64(fi.Mode().Perm()), Size: fi.Size(), ModTime: fi.ModTime()}); err != nil {
 		return err
 	}
@@ -523,6 +540,9 @@ func (e *Engine) restoreArtifact(ctx context.Context, runID uuid.UUID, ws string
 	m, patch, files, data, ok := e.readArtifact(runID)
 	if !ok {
 		return nil
+	}
+	if stepexec.UnderRoot(ws) {
+		return e.restoreOrgArtifact(ctx, runID, ws, m, patch, files, data)
 	}
 	if len(patch) > 0 && m.Git {
 		cmd := exec.CommandContext(ctx, "git", "-C", ws, "apply", "--binary", "--whitespace=nowarn", "-")

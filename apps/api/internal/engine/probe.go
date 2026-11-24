@@ -117,7 +117,7 @@ func probeLocal(ctx context.Context, p catalog.Provider) (string, error) {
 		return "", err
 	}
 	env, _ := workflow.ResolveEnv(nil)
-	agent, closeAgent, err := localAgent(p, p.Model, dir, env)
+	agent, closeAgent, err := localAgent(p, p.Model, dir, env, nil)
 	if err != nil {
 		return "", err
 	}
