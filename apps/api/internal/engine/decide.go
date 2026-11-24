@@ -134,17 +134,21 @@ func (e *Engine) classifierFor(ctx context.Context, step *workflow.Step, project
 	if err != nil {
 		return nil, err
 	}
-	if v := keys.platform["WFX_CLASSIFIER_BASE_URL"]; v != "" {
-		opts.BaseURL = v
+	if v := keys.ownEndpoint("WFX_CLASSIFIER_BASE_URL", keyEnv); v != "" {
+		opts.BaseURL = v // the project's own endpoint, with its own key
 	}
 	if keys.isolated {
 		// A header that expands ${VAR} would read this process's
 		// environment, which is never an organization's.
+		// A copy: the map is the registry entry's own, which other
+		// projects' judges read.
+		kept := map[string]string{}
 		for k, v := range opts.Headers {
-			if strings.Contains(v, "$") {
-				delete(opts.Headers, k)
+			if !strings.Contains(v, "$") {
+				kept[k] = v
 			}
 		}
+		opts.Headers = kept
 	}
 	if keyEnv != "" {
 		key := keys.lookup(keyEnv)

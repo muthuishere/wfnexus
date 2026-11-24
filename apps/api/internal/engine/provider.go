@@ -109,8 +109,8 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 			model = e.cfg.Model
 		}
 		base := e.cfg.LLMBaseURL
-		if v := keys.platform["WFX_LLM_BASE_URL"]; v != "" {
-			base = v // the project's own endpoint (byok.go)
+		if v := keys.ownEndpoint("WFX_LLM_BASE_URL", e.cfg.LLMAPIKeyEnv); v != "" {
+			base = v // the project's own endpoint, with its own key (byok.go)
 		}
 		key := keys.lookup(e.cfg.LLMAPIKeyEnv)
 		// No key variable configured means none is needed (a self-hosted
@@ -214,6 +214,12 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 		env, err := workflow.ResolveEnv(own)
 		if err != nil {
 			return resolved{}, fmt.Errorf("step %s: %w", step.ID, err)
+		}
+		if keys.isolated {
+			// The adapter starts the program with this process's
+			// environment underneath; everything outside the allowlist is
+			// set to nothing first (byok.go).
+			env = append(orgMaskEnv(workdir), env...)
 		}
 		env = append(env, e.isolationEnv(keys)...)
 		// Devin discovers skills natively from <workdir>/.devin/skills, so the

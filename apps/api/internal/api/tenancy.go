@@ -547,6 +547,9 @@ func (s *Server) tenantRunGuard(ctx context.Context, project string, def *workfl
 	if err != nil {
 		return fmt.Errorf("refused: the tenant of project %q cannot be read: %w", project, err)
 	}
+	if err := orgMayUseRunner(tenant, runnerLabels(def)); err != nil {
+		return err
+	}
 	if tenant == store.DefaultTenant || !s.tenantGuarded(ctx, tenant) {
 		return nil
 	}
@@ -626,4 +629,72 @@ func (s *Server) noOrgSeparator(w http.ResponseWriter, r *http.Request, name str
 	}
 	writeErr(w, http.StatusBadRequest, fmt.Errorf("a name may not contain %q on an install with organizations", orgProjectSep))
 	return false
+}
+
+// orgMayUseRunner is THE policy for remote runners (`runs-on`) of a tenant's
+// workflows, asked at save, at validation and before every execution (the
+// engine's run guard). A runner holds the server's environment, not a
+// project's: it cannot receive an organization's own model keys (byok), so
+// an organization's project may use none today. The default tenant uses
+// runners as before.
+//
+// "Bring your own runner" plugs in HERE and nowhere else: a runner an
+// organization registered itself, holding its own keys, would be allowed
+// when every label names one of that tenant's runners.
+func orgMayUseRunner(tenant string, labels []string) error {
+	if tenant == "" || tenant == store.DefaultTenant || len(labels) == 0 {
+		return nil
+	}
+	return fmt.Errorf("runs-on %q is not available to an organization's project: the shared runners cannot use the project's own model keys", labels[0])
+}
+
+// runnerLabels is every runner label a definition names: its own default,
+// each job's and each step's (nested steps included).
+func runnerLabels(d *workflow.Definition) []string {
+	if d == nil {
+		return nil
+	}
+	var out []string
+	add := func(l string) {
+		if l != "" {
+			out = append(out, l)
+		}
+	}
+	add(d.RunsOn)
+	for _, j := range d.Jobs {
+		if j != nil {
+			add(j.RunsOn)
+		}
+	}
+	var walk func([]workflow.Step)
+	walk = func(steps []workflow.Step) {
+		for _, st := range steps {
+			add(st.RunsOn)
+			walk(st.Steps)
+		}
+	}
+	walk(d.Steps)
+	for _, j := range d.Jobs {
+		if j != nil {
+			walk(j.Steps)
+		}
+	}
+	return out
+}
+
+// saveRunnerPolicy is orgMayUseRunner for a definition saved into project
+// (or, with no project, by the caller's organization).
+func (s *Server) saveRunnerPolicy(r *http.Request, project string, def *workflow.Definition) error {
+	tenant := store.DefaultTenant
+	if sub := orgPerson(r); sub != nil {
+		tenant = sub.Tenant
+	}
+	if project != "" && s.store != nil {
+		t, err := s.store.ProjectTenant(r.Context(), project)
+		if err != nil {
+			return fmt.Errorf("refused: the tenant of project %q cannot be read", project)
+		}
+		tenant = t
+	}
+	return orgMayUseRunner(tenant, runnerLabels(def))
 }

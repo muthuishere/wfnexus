@@ -547,6 +547,10 @@ func (s *Server) validateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"valid": false, "error": err.Error()})
 		return
 	}
+	if err := s.saveRunnerPolicy(r, "", def); err != nil {
+		writeJSON(w, 200, map[string]any{"valid": false, "error": err.Error()})
+		return
+	}
 	writeJSON(w, 200, map[string]any{"valid": true, "definition": def})
 }
 
@@ -983,6 +987,14 @@ func (s *Server) saveWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.orgGuardSave(r, def); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	target := project
+	if target == "" {
+		target = s.eng.ProjectFor(name)
+	}
+	if err := s.saveRunnerPolicy(r, target, def); err != nil {
 		writeErr(w, 400, err)
 		return
 	}

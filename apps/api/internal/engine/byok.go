@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 
+	"github.com/muthuishere/wfnexus/apps/api/internal/model"
 	"github.com/muthuishere/wfnexus/apps/api/internal/store"
 )
 
@@ -38,9 +40,30 @@ type providerKeys struct {
 	// platform is the platform's stored env for the project: system then
 	// project for the default tenant, the project's own for an organization.
 	platform map[string]string
+	// project is the project's OWN env only (no system scope): an endpoint
+	// override is honoured only beside a key from the same place
+	// (ownEndpoint).
+	project map[string]string
 	// isolated: an organization's project — never this process's
 	// environment.
 	isolated bool
+}
+
+// ownEndpoint is a project's endpoint override (baseVar), honoured ONLY when
+// the key that goes with it (keyVar) is the project's own too — a project
+// admin must not be able to send the company's key (system scope, or this
+// process's environment) to an endpoint of their choosing. "" when the
+// override does not apply; a variable with no key (keyVar "") is the
+// project's to point anywhere.
+func (k providerKeys) ownEndpoint(baseVar, keyVar string) string {
+	base := k.project[baseVar]
+	if base == "" {
+		return ""
+	}
+	if keyVar != "" && k.project[keyVar] == "" {
+		return ""
+	}
+	return base
 }
 
 // lookup reads one key by name.
@@ -90,7 +113,13 @@ func (e *Engine) keysFor(ctx context.Context, project string) (providerKeys, err
 	if err != nil {
 		return providerKeys{}, err
 	}
-	return providerKeys{platform: env, isolated: e.projectIsolated(ctx, project)}, nil
+	own := map[string]string{}
+	if project != "" && e.secrets != nil && e.store != nil {
+		if own, err = e.store.EnvFor(ctx, e.secrets, model.ScopeProject, project); err != nil {
+			return providerKeys{}, err
+		}
+	}
+	return providerKeys{platform: env, project: own, isolated: e.projectIsolated(ctx, project)}, nil
 }
 
 // knownProviderKeyEnvs are the provider key variables an agent CLI reads by
@@ -146,6 +175,50 @@ func (e *Engine) isolationEnv(keys providerKeys) []string {
 		out = append(out, n+"="+keys.platform[n])
 	}
 	return out
+}
+
+// AN ORGANIZATION'S PROCESSES START FROM AN ALLOWLIST. A program an
+// organization's step runs — a shell `run:`, an agent CLI, an ACP agent —
+// gets this server's environment only for the names below; the project's
+// own env, the run's facts and the step's own `env:` are layered on top as
+// for anyone. Everything else of this process — a database URL with its
+// password, a cloud secret, the server's key, a model key under any name —
+// it never sees. (A denylist of key names was not enough: an agent with
+// auto-approve can run printenv.)
+var orgAllowedEnv = map[string]bool{"PATH": true, "LANG": true, "TZ": true, "TMPDIR": true, "TERM": true}
+
+func orgAllowed(name string) bool {
+	return orgAllowedEnv[name] || strings.HasPrefix(name, "LC_")
+}
+
+// orgBaseEnv is what an organization's process starts from: the allowed
+// names of this process's environment, and HOME set to the step's own
+// directory (never this server's home).
+func orgBaseEnv(home string) []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if name, _, ok := strings.Cut(kv, "="); ok && orgAllowed(name) {
+			out = append(out, kv)
+		}
+	}
+	if home != "" {
+		out = append(out, "HOME="+home)
+	}
+	return out
+}
+
+// orgMaskEnv is orgBaseEnv for a program started by the agent adapter, which
+// always puts this process's environment underneath what it is given: every
+// other inherited name is set to nothing, ahead of the step's own env (a
+// later duplicate wins), so the program sees none of their values.
+func orgMaskEnv(home string) []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if name, _, ok := strings.Cut(kv, "="); ok && !orgAllowed(name) && name != "HOME" {
+			out = append(out, name+"=")
+		}
+	}
+	return append(out, orgBaseEnv(home)...)
 }
 
 // keyedTransport puts one request's credential on it, whatever else set

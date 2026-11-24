@@ -148,14 +148,18 @@ func (e *Engine) runCommand(ctx context.Context, runID uuid.UUID, step *workflow
 	for k, v := range story.env() {
 		stepEnv = append(stepEnv, k+"="+v)
 	}
-	c.Env = append(append(os.Environ(), stepEnv...), dataEnv...)
-	// An organization's step never inherits this process's provider keys
-	// (byok.go): each is set to the project's own value or to nothing.
-	if keys, err := e.keysFor(ctx, e.projectOfRun(ctx, runID)); err != nil {
+	// An organization's step starts from the allowlist, not this process's
+	// environment, and its provider keys are the project's own or nothing
+	// (byok.go). Everyone else: as before.
+	keys, err := e.keysFor(ctx, e.projectOfRun(ctx, runID))
+	if err != nil {
 		return nil, fmt.Errorf("step %s: %w", step.ID, err)
-	} else {
-		c.Env = append(c.Env, e.isolationEnv(keys)...)
 	}
+	base := os.Environ()
+	if keys.isolated {
+		base = orgBaseEnv(data.WorkDir)
+	}
+	c.Env = append(append(append(base, stepEnv...), dataEnv...), e.isolationEnv(keys)...)
 	var stdout, stderr strings.Builder
 	c.Stdout, c.Stderr = &stdout, &stderr
 	runErr := c.Run()

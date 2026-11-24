@@ -73,8 +73,13 @@ func byokFixture(t *testing.T, srv *byokServer) *orgFixture {
 	t.Helper()
 	reg := filepath.Join(t.TempDir(), "registries.json")
 	raw, _ := json.Marshal(map[string]any{
-		"providers": map[string]any{"fake": map[string]any{
-			"kind": "http", "baseUrl": srv.URL + "/llm", "model": "m", "style": "openai", "apiKeyEnv": byokKeyEnv}},
+		"providers": map[string]any{
+			"fake": map[string]any{
+				"kind": "http", "baseUrl": srv.URL + "/llm", "model": "m", "style": "openai", "apiKeyEnv": byokKeyEnv},
+			// An agent CLI that writes the environment it was given to $DUMP_TO.
+			"printenv": map[string]any{"kind": "cli",
+				"command": []string{"sh", "-c", `env > "$DUMP_TO"; echo '{}'`, "{{prompt}}"}},
+		},
 		"classifiers": map[string]any{"jev": map[string]any{
 			"baseUrl": srv.URL + "/jev", "model": "m", "apiKeyEnv": byokJevKeyEnv}},
 	})
@@ -364,5 +369,123 @@ func testByokShellStepGetsNoCompanyKey(t *testing.T) {
 	id, _ = f.byokRun(t, f.root, "show-key-solo")
 	if r := f.do(f.root, "GET", "/api/runs/"+id, nil); !strings.Contains(r.body, "key=["+byokProcessKey+"]") {
 		t.Errorf("a default-tenant shell step lost the process environment: %.400s", r.body)
+	}
+}
+
+// ---- what an organization's processes see of this server ----
+
+var byokPlanted = map[string]string{
+	"DATABASE_URL":   "postgres://app:db-pass-91c@db.internal/app",
+	"S3_SECRET_KEY":  "s3-secret-4e77",
+	"WFX_SECRET_KEY": "wfx-secret-key-planted-0d2",
+	"COHERE_API_KEY": "cohere-process-key-a19",
+	"FOO_API_KEY":    "foo-process-key-71b",
+	"SOME_TOKEN":     "some-token-c3d",
+}
+
+// An organization's agent CLI and shell step see none of this server's
+// environment but the allowlist (PATH, …) and the project's own values; a
+// default-tenant step is unchanged.
+func TestByokOrgProcessesStartFromAnAllowlist(t *testing.T) {
+	orgOnBothStores(t, testByokOrgProcessesStartFromAnAllowlist)
+}
+
+func testByokOrgProcessesStartFromAnAllowlist(t *testing.T) {
+	srv := newByokServer(t)
+	for k, v := range byokPlanted {
+		t.Setenv(k, v)
+	}
+	f := byokFixture(t, srv)
+	dir := t.TempDir()
+	for _, c := range []struct{ project, name string }{{orgAcmeP, "env-acme"}, {orgSoloP, "env-solo"}} {
+		orgYAML(t, f.dirs[c.project], c.name+"-agent.yaml", "name: "+c.name+"-agent\nsteps:\n  - id: a\n    provider: printenv\n    prompt: hi\n    max_attempts: 1\n    env:\n      DUMP_TO: "+filepath.Join(dir, c.name+"-agent.env")+"\n    output_schema:\n      type: object\n")
+		orgYAML(t, f.dirs[c.project], c.name+"-shell.yaml", "name: "+c.name+"-shell\nsteps:\n  - id: sh\n    run: env > "+filepath.Join(dir, c.name+"-shell.env")+"\n")
+	}
+	if err := f.eng.ReloadDefinitions(); err != nil {
+		t.Fatal(err)
+	}
+	f.setEnv(t, orgAcmeP, "PROJ_VALUE", "acme-own-config")
+	read := func(n string) string {
+		raw, err := os.ReadFile(filepath.Join(dir, n))
+		if err != nil {
+			t.Fatalf("%s was not written: %v", n, err)
+		}
+		return string(raw)
+	}
+	for _, wf := range []string{"env-acme-agent", "env-acme-shell"} {
+		f.byokRun(t, f.alice, wf)
+		got := read(strings.TrimPrefix(wf, "") + ".env")
+		for k, v := range byokPlanted {
+			if strings.Contains(got, v) {
+				t.Errorf("%s saw %s from the server", wf, k)
+			}
+		}
+		if !strings.Contains(got, "PATH=") || !strings.Contains(got, "PROJ_VALUE=acme-own-config") {
+			t.Errorf("%s lacks PATH or the project's own value: %.400s", wf, got)
+		}
+	}
+	for _, wf := range []string{"env-solo-agent", "env-solo-shell"} {
+		f.byokRun(t, f.root, wf)
+		if got := read(wf + ".env"); !strings.Contains(got, byokPlanted["DATABASE_URL"]) {
+			t.Errorf("a default-tenant %s lost the server environment", wf)
+		}
+	}
+}
+
+// A project's judge endpoint override is honoured only with the project's
+// own key: a default-tenant project admin cannot send the company's key to
+// an endpoint of their choosing.
+func TestByokProjectEndpointNeedsItsOwnKey(t *testing.T) {
+	orgOnBothStores(t, testByokProjectEndpointNeedsItsOwnKey)
+}
+
+func testByokProjectEndpointNeedsItsOwnKey(t *testing.T) {
+	srv := newByokServer(t)
+	f := byokFixture(t, srv)
+	f.setEnv(t, orgSoloP, "WFX_CLASSIFIER_BASE_URL", srv.URL+"/evil")
+	qs := map[string]workflow.Question{"ok": {Type: "noul", Instructions: "is it ok?"}}
+	items := []engine.JudgeItem{{ID: "1", State: "x"}}
+	_, _, _ = f.eng.Judge(context.Background(), orgSoloP, "jev", qs, items, judge.DefaultBands, 1)
+	if got := srv.seen("evil"); len(got) != 0 {
+		t.Errorf("the company key went to the project's endpoint: %v", got)
+	}
+	if got := srv.seen("jev"); len(got) == 0 || got[0] != "Bearer "+byokProcessKey {
+		t.Errorf("the default endpoint was not used with the company key: %v", got)
+	}
+	// With the project's own key, its endpoint is honoured.
+	f.setEnv(t, orgSoloP, byokJevKeyEnv, "solo-own-judge-key")
+	_, _, _ = f.eng.Judge(context.Background(), orgSoloP, "jev", qs, items, judge.DefaultBands, 1)
+	if got := srv.seen("evil"); len(got) == 0 || got[0] != "Bearer solo-own-judge-key" {
+		t.Errorf("the project's own endpoint with its own key: %v", got)
+	}
+}
+
+// runs-on is refused for an organization's project — at save, at
+// validation and before a run — and allowed for the default tenant.
+func TestByokOrgProjectsMayNotUseRunners(t *testing.T) {
+	orgOnBothStores(t, testByokOrgProjectsMayNotUseRunners)
+}
+
+func testByokOrgProjectsMayNotUseRunners(t *testing.T) {
+	f := newOrgFixture(t, "")
+	def := func(name string) map[string]any {
+		return map[string]any{"definition": map[string]any{"name": name, "steps": []any{
+			map[string]any{"id": "a", "prompt": "hi", "runsOn": "gpu", "output_schema": map[string]any{"type": "object"}}}}}
+	}
+	if r := f.do(f.alice, "PUT", "/api/workflows/remote-x?project="+orgAcmeP, def("remote-x")); r.code != 400 || !strings.Contains(r.body, "runs-on") {
+		t.Errorf("alice saving a runs-on workflow: %d %.200s", r.code, r.body)
+	}
+	if r := f.do(f.alice, "POST", "/api/workflows/validate", def("remote-y")); !strings.Contains(r.body, `"valid":false`) {
+		t.Errorf("validating a runs-on draft as acme: %d %.200s", r.code, r.body)
+	}
+	orgYAML(t, f.dirs[orgAcmeP], "remote-z.yaml", "name: remote-z\nsteps:\n  - id: a\n    run: \"true\"\n    runs-on: gpu\n")
+	if err := f.eng.ReloadDefinitions(); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.do(f.root, "POST", "/api/workflows/remote-z/runs", map[string]any{}); r.code != 403 || !strings.Contains(r.body, "runs-on") {
+		t.Errorf("starting an org project's runs-on workflow: %d %.200s", r.code, r.body)
+	}
+	if r := f.do(f.root, "PUT", "/api/workflows/remote-solo?project="+orgSoloP, def("remote-solo")); r.code != 200 {
+		t.Errorf("a default-tenant runs-on save: %d %.200s", r.code, r.body)
 	}
 }

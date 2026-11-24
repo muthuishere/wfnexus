@@ -90,6 +90,10 @@ func (s *Server) copy(w http.ResponseWriter, r *http.Request, take copyFn) {
 		writeErr(w, http.StatusForbidden, errors.New("forbidden: you may not save workflows into this project"))
 		return
 	}
+	if err := s.saveRunnerPolicy(r, into, def); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	if err := s.orgGuardSave(r, def); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
