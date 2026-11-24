@@ -113,7 +113,9 @@ func (e *Engine) resolveLLMWithEnv(step *workflow.Step, workdir string, stepEnv 
 			base = v // the project's own endpoint (byok.go)
 		}
 		key := keys.lookup(e.cfg.LLMAPIKeyEnv)
-		if keys.isolated && key == "" {
+		// No key variable configured means none is needed (a self-hosted
+		// endpoint), exactly as for a provider without apiKeyEnv.
+		if keys.isolated && key == "" && e.cfg.LLMAPIKeyEnv != "" {
 			return resolved{}, keys.missingKey("the default model", e.cfg.LLMAPIKeyEnv)
 		}
 		return resolved{LLM: &agents.LLMOptions{
