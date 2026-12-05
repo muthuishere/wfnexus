@@ -44,12 +44,14 @@ type Engine struct {
 	// testHookBeforeCallStep runs before a call's step starts (tests only).
 	testHookBeforeCallStep func(step *workflow.Step, dir string)
 
-	cfg     config.Config
-	store   Store
-	blob    Artifacts
-	defs    map[string]*workflow.Definition
-	skills  *skills.Registry
-	catalog *catalog.Catalog
+	cfg   config.Config
+	store Store
+	// runGuard is asked before every execution (concurrency.go).
+	runGuard RunGuard
+	blob     Artifacts
+	defs     map[string]*workflow.Definition
+	skills   *skills.Registry
+	catalog  *catalog.Catalog
 	// priceTab is the model_prices table in memory (prices.go).
 	priceTab priceTable
 	// sourceSkips records workflow sources that did not load — a broken file in
@@ -510,10 +512,59 @@ func (e *Engine) DeleteClassifier(name string) error {
 // DeleteWorkflow removes a workflow and reloads. Runs already recorded against
 // it keep their history; only new runs are refused.
 func (e *Engine) DeleteWorkflow(name string) error {
+	// Where its state lives, read while it is still loaded.
+	keys := e.workflowStateKeys(context.Background(), name)
 	if err := workflow.Delete(e.cfg.WorkflowsDir, name); err != nil {
 		return err
 	}
-	return e.ReloadDefinitions()
+	if err := e.ReloadDefinitions(); err != nil {
+		return err
+	}
+	e.forgetState(context.Background(), keys, nil)
+	return nil
+}
+
+// workflowStateKeys names the state namespace a workflow's state lives under
+// (StateWorkflow), unless another loaded workflow shares it — a bare key two
+// unbound projects' same-named workflows both write — in which case it is
+// not this workflow's alone to delete.
+func (e *Engine) workflowStateKeys(ctx context.Context, name string) []string {
+	def := e.Definitions()[name]
+	if def == nil || e.store == nil {
+		return nil
+	}
+	key := e.StateWorkflow(ctx, name, def.Source)
+	for k, d := range e.Definitions() {
+		if d != def && d.Name == def.Name && d.Source != def.Source && e.StateWorkflow(ctx, k, d.Source) == key {
+			return nil
+		}
+	}
+	return []string{key}
+}
+
+// forgetState deletes the state of workflows (their keys) and of projects
+// (their names: the project's own namespace, and every workflow and step
+// namespace stored under "<project>/"), once they are gone, so a row never
+// outlives what it belonged to (#189). A failure is logged: the deletion has
+// happened, and leftover rows are only ever read through tenantVisible.
+func (e *Engine) forgetState(ctx context.Context, workflowKeys, projects []string) {
+	if e.store == nil {
+		return
+	}
+	logErr := func(err error) {
+		if err != nil {
+			log.Printf("engine: forgetting state: %v", err)
+		}
+	}
+	for _, k := range workflowKeys {
+		logErr(e.store.DeleteStateNamespace(ctx, model.StateScopeWorkflow, k))
+		logErr(e.store.DeleteStateByPrefix(ctx, model.StateScopeStep, k+"/"))
+	}
+	for _, p := range projects {
+		logErr(e.store.DeleteStateNamespace(ctx, model.StateScopeProject, p))
+		logErr(e.store.DeleteStateByPrefix(ctx, model.StateScopeWorkflow, p+"/"))
+		logErr(e.store.DeleteStateByPrefix(ctx, model.StateScopeStep, p+"/"))
+	}
 }
 
 func (e *Engine) Subscribe(runID uuid.UUID) (<-chan *model.Event, func()) {
@@ -1107,6 +1158,9 @@ func (e *Engine) Retry(ctx context.Context, runID uuid.UUID, stepID string) erro
 	if def == nil {
 		return fmt.Errorf("unknown workflow %q", run.Workflow)
 	}
+	if err := e.checkRunGuard(ctx, run.Project, def); err != nil {
+		return err
+	}
 	if s := def.Lookup(stepID); s != nil && s.WriteEffect && !isIterationRow(stepID) {
 		stepID = callHeadRow(s)
 	}
@@ -1128,6 +1182,14 @@ func (e *Engine) resume(ctx context.Context, runID uuid.UUID) error {
 	def := e.defs[run.Workflow]
 	if def == nil {
 		return fmt.Errorf("unknown workflow %q", run.Workflow)
+	}
+	// Every execution — a new run, a retry, a run continuing after an
+	// approval, an answer or an input — resumes here, so the run guard is
+	// asked again: a run admitted before its tenant's policy changed stops
+	// here, failed with the reason, instead of running.
+	if err := e.checkRunGuard(ctx, run.Project, def); err != nil {
+		e.setRun(ctx, runID, "failed", run.CurrentStep, err.Error())
+		return nil
 	}
 	// What every remote `use:` RESOLVED to, on this run's own event stream. The
 	// COMMIT is recorded and the tag is not, because a tag can move and a
@@ -1446,4 +1508,58 @@ func gitRev(ctx context.Context, dir string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// RekeyBoundState moves a bound project's workflows' state from the bare
+// names it was kept under while the project was unbound to the qualified
+// names StateWorkflow reads now that it is bound (#189). Without it the
+// workflows lose sight of their state, and a bare row — which stateProject
+// reads as the default tenant's — would be readable by a person in no
+// organization who owns a workflow of the same name. A bare name another
+// project's workflow shares is not this project's alone, and is left. A key
+// already present under the new name is not overwritten.
+func (e *Engine) RekeyBoundState(ctx context.Context, project string) error {
+	if e.store == nil {
+		return nil
+	}
+	move := func(scope string, vars []model.StateVar, from, to string) error {
+		for _, v := range vars {
+			name := to + strings.TrimPrefix(v.ScopeName, from)
+			if _, ok, err := e.store.GetState(ctx, scope, name, v.Key); err != nil {
+				return err
+			} else if !ok {
+				if err := e.store.PutState(ctx, scope, name, v.Key, v.Value); err != nil {
+					return err
+				}
+			}
+			if err := e.store.DeleteState(ctx, scope, v.ScopeName, v.Key); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for k, d := range e.Definitions() {
+		if d.Source != project || strings.Contains(k, "/") {
+			continue
+		}
+		keys := e.workflowStateKeys(ctx, k)
+		if len(keys) == 0 || keys[0] == k {
+			continue // shared, or the project is not bound
+		}
+		wf, err := e.store.ListState(ctx, model.StateScopeWorkflow, k)
+		if err != nil {
+			return err
+		}
+		if err := move(model.StateScopeWorkflow, wf, k, keys[0]); err != nil {
+			return err
+		}
+		steps, err := e.store.ListStateByPrefix(ctx, model.StateScopeStep, k+"/")
+		if err != nil {
+			return err
+		}
+		if err := move(model.StateScopeStep, steps, k+"/", keys[0]+"/"); err != nil {
+			return err
+		}
+	}
+	return nil
 }

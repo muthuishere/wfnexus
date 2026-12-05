@@ -65,6 +65,32 @@ func (s *Store) GetConversation(ctx context.Context, channel, chat string) (mode
 	return c, err
 }
 
+// ListConversationsInTenant is ListConversations for one tenant, filtered in
+// the query so another tenant's busy chats never push this tenant's off the
+// page (#189). A conversation belongs to its project's tenant; one with no
+// project is the default tenant's.
+func (s *Store) ListConversationsInTenant(ctx context.Context, tenant string, limit int) ([]model.Conversation, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.query(ctx, `SELECT `+convCols+` FROM conversations
+		WHERE `+tenantOfProject("conversations.project")+` = $1
+		ORDER BY updated_ns DESC LIMIT $2`, tenant, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Conversation{}
+	for rows.Next() {
+		c, err := scanConversation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // ListConversations returns conversations, most recently updated first.
 func (s *Store) ListConversations(ctx context.Context, limit int) ([]model.Conversation, error) {
 	if limit <= 0 {

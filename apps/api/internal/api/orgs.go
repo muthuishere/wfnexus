@@ -24,7 +24,7 @@ import (
 // stranger in with an unscoped view and shell steps, so every provider that
 // sets orgClaim is REFUSED when the providers are built. The change that
 // wires #189 sets this to true, and nothing else does.
-const orgScopingEnforced = false
+const orgScopingEnforced = true
 
 // orgScopingForTest is how a test exercises the sign-in path before #189.
 // Nothing outside _test.go files assigns it.
@@ -43,6 +43,12 @@ var (
 	errOrgUnknown    = errors.New("the organization is not set up on this server")
 	errOrgSwitch     = errors.New("this account belongs to another organization")
 	errOrgUnbound    = errors.New("unauthenticated: sign in again to join your organization")
+	// errOrgSuperadmin: an organization's identity provider never signs in
+	// the operator.
+	errOrgSuperadmin = errors.New("unauthenticated: a superadmin signs in with a password or a provider without orgClaim")
+	// errProviderGone: the provider a person is bound to is no longer
+	// configured (renamed or removed); what it decided cannot be known.
+	errProviderGone = errors.New("unauthenticated: your sign-in provider is no longer configured here")
 )
 
 // orgSignIn is what one sign-in says about the person's organization.
@@ -133,10 +139,14 @@ func (s *Server) bindOrg(ctx context.Context, p *login.Provider, u *store.User, 
 }
 
 // orgProviderOf says whether the provider a user is bound to sets orgClaim.
-// It reads the store only when some configured provider sets orgClaim, so an
-// install without organizations does no extra work per request.
-func (s *Server) orgProviderOf(ctx context.Context, u *store.User) (bool, error) {
-	any := false
+// It reads the store only when some configured provider sets orgClaim, or
+// when must is set (the person has an organization binding), so an install
+// without organizations does no extra work per request. It fails closed: a
+// bound provider this server no longer has (renamed or removed) is
+// errProviderGone, never "not an organization provider". A local account
+// (password) is bound to none.
+func (s *Server) orgProviderOf(ctx context.Context, u *store.User, must bool) (bool, error) {
+	any := must
 	for _, p := range s.providers {
 		any = any || p.Config.OrgClaim != ""
 	}
@@ -147,8 +157,15 @@ func (s *Server) orgProviderOf(ctx context.Context, u *store.User) (bool, error)
 	if err != nil {
 		return false, err
 	}
+	if prov == "" || prov == "password" {
+		return false, nil
+	}
 	p := s.providers[prov]
-	return p != nil && p.Config.OrgClaim != "", nil
+	if p == nil {
+		log.Printf("auth: AUDIT %q refused: bound to provider %q, which is not configured", u.Name, prov)
+		return false, errProviderGone
+	}
+	return p.Config.OrgClaim != "", nil
 }
 
 // orgGuarded says whether the caller is a person in an organization whose

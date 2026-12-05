@@ -218,7 +218,14 @@ tasks:
     cmds: [node --test adapters/apl-whatsapp.test.js]
   test:
     dir: apps/api
-    cmds: [go test ./internal/... ./cmd/...]
+    # A test whose service (Postgres) is missing FAILS rather than skips: the
+    # gate must not pass with the organization-isolation spec skipped.
+    # Point TEST_DATABASE_URL at a Postgres server, or run `task infra:up`.
+    env:
+      WFX_TEST_REQUIRE_DEPS: "1"
+    # The organization suite runs on Postgres AND SQLite; the api package
+    # takes longer than go test's default 10 minutes on a busy machine.
+    cmds: [go test -timeout 30m ./internal/... ./cmd/...]
   agentadapter:test:
     desc: The public agent-CLI adapter module (agentadapter/), race detector on
     dir: agentadapter
@@ -254,12 +261,13 @@ tasks:
     env:
       GIT_CONFIG_GLOBAL: /dev/null
       GIT_CONFIG_SYSTEM: /dev/null
+      WFX_TEST_REQUIRE_DEPS: "1"
     cmds:
       - go clean -testcache
       - >-
         env -u OPENROUTER_API_KEY -u ANTHROPIC_API_KEY -u OPENAI_API_KEY
         -u GEMINI_API_KEY -u GROQ_API_KEY -u DEEPSEEK_API_KEY -u MISTRAL_API_KEY
-        go test ./internal/... ./cmd/...
+        go test -timeout 30m ./internal/... ./cmd/...
 
   test:race:
     desc: The concurrency paths — the planner and the scheduler run steps in parallel

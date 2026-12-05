@@ -145,10 +145,11 @@ func (s *Server) externalUser(ctx context.Context, p *login.Provider, id *login.
 		return nil, errLinkPending
 	}
 	if org != nil && u.Role == RoleSuperadmin {
-		// A superadmin is the operator, across every tenant; binding them
-		// to one organization would neither contain them nor be right. The
-		// account stays unscoped (Tenant "").
-		log.Printf("auth: AUDIT account %q is a superadmin: not bound to organization %q (tenant %s) on sign-in (%s)", u.Name, org.name, org.tenant, provider)
+		// The operator signs in with a password or a provider without
+		// orgClaim: an organization's identity provider must never control
+		// operator login (ADR 0035).
+		log.Printf("auth: AUDIT sign-in as superadmin %q (%s) refused: an organization provider never signs in a superadmin", u.Name, provider)
+		return nil, errOrgSuperadmin
 	} else if org != nil {
 		if err := s.bindOrg(ctx, p, u, org); err != nil {
 			if created {

@@ -9,13 +9,16 @@ import (
 	"testing"
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/config"
+	"github.com/muthuishere/wfnexus/apps/api/internal/engine"
 	"github.com/muthuishere/wfnexus/apps/api/internal/login"
+	"github.com/muthuishere/wfnexus/apps/api/internal/skills"
 	"github.com/muthuishere/wfnexus/apps/api/internal/store"
+	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
 )
 
 // Organizations at sign-in (#188, ADR 0035). The sign-in path is exercised
-// with orgScopingForTest on; TestOrgClaimIsRefusedUntilScopingIsEnforced
-// proves that without it a provider with orgClaim is not enabled at all.
+// with orgScopingForTest on; TestOrgClaimProviderIsEnabledNowScopingIsEnforced
+// proves the provider is enabled now that #189 enforces the scoping.
 
 // acmeID is the tenant the claim "acme" maps to on the test provider.
 var acmeID = store.OrgTenantID("sso", "acme")
@@ -37,6 +40,9 @@ func orgConfig(op *mockOP, edit func(p *config.AuthProvider)) config.Auth {
 	a.Providers[0].RoleClaim = "roles"
 	a.Providers[0].RoleMap = map[string]string{"Org.Admin": config.OrgRoleAdmin, "Org.Reader": config.OrgRoleMember}
 	a.Providers[0].AutoCreateOrg = true
+	// autoCreateOrg needs allowedOrgs: every organization these tests sign
+	// in with (a case that tests allowedOrgs itself replaces the list).
+	a.Providers[0].AllowedOrgs = []string{"acme", "globex", "Acme Corp", store.DefaultTenant, acmeID, strings.Repeat("a", 300)}
 	if edit != nil {
 		edit(&a.Providers[0])
 	}
@@ -46,7 +52,7 @@ func orgConfig(op *mockOP, edit func(p *config.AuthProvider)) config.Auth {
 func orgServer(t *testing.T, op *mockOP, edit func(p *config.AuthProvider)) (http.Handler, *store.Store) {
 	t.Helper()
 	t.Setenv("TEST_SSO_SECRET", "s3cret-value")
-	return testServerPublic(t, orgConfig(op, edit), testPublicURL)
+	return orgServerPublic(t, orgConfig(op, edit), testPublicURL)
 }
 
 // idClaims makes the mock provider's id_token carry these claims.
@@ -58,7 +64,9 @@ func idClaims(op *mockOP, extra map[string]any) {
 	}
 }
 
-func TestOrgSignIn(t *testing.T) {
+func TestOrgSignIn(t *testing.T) { orgOnBothStores(t, testOrgSignIn) }
+
+func testOrgSignIn(t *testing.T) {
 	withOrgScoping(t)
 	for _, c := range []struct {
 		name     string
@@ -82,6 +90,9 @@ func TestOrgSignIn(t *testing.T) {
 			want:  303, tenant: acmeID, role: config.OrgRoleMember},
 		{name: "no role claim is member",
 			first: map[string]any{"tid": "acme"},
+			want:  303, tenant: acmeID, role: config.OrgRoleMember},
+		{name: "roleMap keys match exactly, case and all",
+			first: map[string]any{"tid": "acme", "roles": []any{"org.admin", "ORG.ADMIN"}},
 			want:  303, tenant: acmeID, role: config.OrgRoleMember},
 		{name: "any mapped admin value wins",
 			first: map[string]any{"tid": "acme", "roles": []any{"Org.Reader", "Org.Admin"}},
@@ -183,6 +194,10 @@ func TestOrgSignIn(t *testing.T) {
 // The org claim is read from the signed id_token, never from userinfo: a
 // claim only userinfo carries is as good as no claim.
 func TestOrgClaimIsReadFromTheIDTokenOnly(t *testing.T) {
+	orgOnBothStores(t, testOrgClaimIsReadFromTheIDTokenOnly)
+}
+
+func testOrgClaimIsReadFromTheIDTokenOnly(t *testing.T) {
 	withOrgScoping(t)
 	op := newMockOP(t, "s3cret-value")
 	op.userinfo["tid"] = "acme"
@@ -211,30 +226,37 @@ func TestNoOrgClaimLeavesSignInUnchanged(t *testing.T) {
 	}
 }
 
-// While organization scoping (#189) is not enforced, a provider that sets
-// orgClaim is not enabled: it is not offered and its sign-in is not served.
-func TestOrgClaimIsRefusedUntilScopingIsEnforced(t *testing.T) {
-	if orgScopingEnforced {
-		t.Skip("organization scoping is enforced in this build")
+// Organization scoping (#189) is enforced in this build, so a provider that
+// sets orgClaim is enabled: it is offered on the sign-in page and its sign-in
+// starts. (Before #189 it was refused when the providers were built.)
+func TestOrgClaimProviderIsEnabledNowScopingIsEnforced(t *testing.T) {
+	orgOnBothStores(t, testOrgClaimProviderIsEnabledNowScopingIsEnforced)
+}
+
+func testOrgClaimProviderIsEnabledNowScopingIsEnforced(t *testing.T) {
+	if !orgScopingEnforced {
+		t.Fatal("organization scoping (#189) is wired, so orgScopingEnforced must be true")
 	}
 	op := newMockOP(t, "s3cret-value")
 	h, _ := orgServer(t, op, nil)
 	res := httptest.NewRecorder()
 	h.ServeHTTP(res, httptest.NewRequest("GET", "/api/auth/providers", nil))
-	if strings.Contains(res.Body.String(), `"sso"`) {
-		t.Fatalf("providers lists the refused provider: %s", res.Body)
+	if !strings.Contains(res.Body.String(), `"sso"`) {
+		t.Fatalf("providers does not list the organization provider: %s", res.Body)
 	}
 	start := httptest.NewRecorder()
 	h.ServeHTTP(start, httptest.NewRequest("GET", "/api/auth/oauth/sso/start", nil))
-	if start.Code == 302 {
-		t.Fatalf("start of a refused provider: %d %s", start.Code, start.Header())
+	if start.Code != 302 {
+		t.Fatalf("start of the organization provider: %d %s", start.Code, start.Header())
 	}
 }
 
 // orgGuarded holds an organization's person to the guard unless their
 // provider says orgPolicy "full". It fails closed: a provider no longer
 // configured leaves them guarded. An unscoped person is never guarded here.
-func TestOrgGuarded(t *testing.T) {
+func TestOrgGuarded(t *testing.T) { orgOnBothStores(t, testOrgGuarded) }
+
+func testOrgGuarded(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		policy   string // "" = the default
@@ -249,7 +271,7 @@ func TestOrgGuarded(t *testing.T) {
 		{"unscoped person", "", true, "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, st := testServerPublic(t, config.Auth{}, testPublicURL)
+			_, st := orgServerPublic(t, config.Auth{}, testPublicURL)
 			ctx := context.Background()
 			u := &store.User{Name: "bob@sso"}
 			if err := st.CreateUser(ctx, u); err != nil {
@@ -302,6 +324,8 @@ func TestOrgConfigValidation(t *testing.T) {
 		{"allowedOrgs", config.AuthProvider{Type: "oidc", OrgClaim: "tid", AllowedOrgs: []string{"acme"}}, true},
 		{"allowedOrgs without orgClaim", config.AuthProvider{Type: "oidc", AllowedOrgs: []string{"acme"}}, false},
 		{"allowedOrgs with an empty value", config.AuthProvider{Type: "oidc", OrgClaim: "tid", AllowedOrgs: []string{""}}, false},
+		{"autoCreateOrg without allowedOrgs", config.AuthProvider{Type: "oidc", OrgClaim: "tid", AutoCreateOrg: true}, false},
+		{"autoCreateOrg with allowedOrgs", config.AuthProvider{Type: "oidc", OrgClaim: "tid", AutoCreateOrg: true, AllowedOrgs: []string{"acme"}}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := c.p
@@ -321,6 +345,10 @@ func TestOrgConfigValidation(t *testing.T) {
 // the refusal happens when the providers are built, so its sign-in is never
 // served, with organization scoping on.
 func TestOrgProviderWithServerRolesIsRefusedAtLoad(t *testing.T) {
+	orgOnBothStores(t, testOrgProviderWithServerRolesIsRefusedAtLoad)
+}
+
+func testOrgProviderWithServerRolesIsRefusedAtLoad(t *testing.T) {
 	withOrgScoping(t)
 	op := newMockOP(t, "s3cret-value")
 	h, _ := orgServer(t, op, func(p *config.AuthProvider) { p.GroupRoles = map[string]string{"admins": "superadmin"} })
@@ -341,6 +369,10 @@ func TestOrgProviderWithServerRolesIsRefusedAtLoad(t *testing.T) {
 // existing account is bound (TestOrgSignIn covers new accounts; this covers
 // one that existed before the sign-in).
 func TestOrgSignInOfAnExistingAccount(t *testing.T) {
+	orgOnBothStores(t, testOrgSignInOfAnExistingAccount)
+}
+
+func testOrgSignInOfAnExistingAccount(t *testing.T) {
 	withOrgScoping(t)
 	for _, c := range []struct {
 		name       string
@@ -348,7 +380,7 @@ func TestOrgSignInOfAnExistingAccount(t *testing.T) {
 		tenant     string
 		role       string
 	}{
-		{"an existing superadmin is not bound", true, "", RoleSuperadmin},
+		{"an existing superadmin is refused, not bound", true, "", RoleSuperadmin},
 		{"an existing ordinary account is bound", false, acmeID, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -370,6 +402,21 @@ func TestOrgSignInOfAnExistingAccount(t *testing.T) {
 			}
 			idClaims(op, map[string]any{"tid": "acme", "roles": "Org.Admin"})
 			w, _ := oauthFlow(t, h, "sso", nil)
+			if c.superadmin {
+				// An organization's identity provider never signs in the
+				// operator (ADR 0035): refused, no session, no binding,
+				// no tenant.
+				if w.Code != 401 || oauthSession(w) != "" {
+					t.Fatalf("a superadmin signed in through an org provider: %d %s", w.Code, w.Body)
+				}
+				if tn, _, _ := st.UserTenant(ctx, u.ID); tn != "" {
+					t.Fatalf("the refused superadmin was bound to %q", tn)
+				}
+				if _, err := st.GetTenant(ctx, acmeID); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("a superadmin's refused sign-in created a tenant: %v", err)
+				}
+				return
+			}
 			if w.Code != 303 {
 				t.Fatalf("sign-in: %d %s", w.Code, w.Body)
 			}
@@ -411,6 +458,15 @@ func orgSignedIn(t *testing.T) (http.Handler, *store.Store, *httptest.ResponseRe
 	return h, st, w, u
 }
 
+// orgServerPublic is testServerPublic on the store the test runs on
+// (orgStoreKind).
+func orgServerPublic(t *testing.T, a config.Auth, publicURL string) (http.Handler, *store.Store) {
+	t.Helper()
+	st := orgStore(t)
+	eng := engine.New(config.Config{Addr: remoteAddr, Auth: a, PublicURL: publicURL, WorkDir: t.TempDir()}, st, nil, map[string]*workflow.Definition{}, skills.Load(), nil)
+	return New(eng, st, nil, remoteAddr, "", nil), st
+}
+
 func execSQL(t *testing.T, st *store.Store, q string) {
 	t.Helper()
 	if _, err := st.DB().Exec(q); err != nil {
@@ -422,6 +478,10 @@ func execSQL(t *testing.T, st *store.Store, q string) {
 // unscoped. Moving a person out (UnbindUserTenant) also ends every session
 // they hold.
 func TestOrgPersonWithoutABindingIsRefused(t *testing.T) {
+	orgOnBothStores(t, testOrgPersonWithoutABindingIsRefused)
+}
+
+func testOrgPersonWithoutABindingIsRefused(t *testing.T) {
 	withOrgScoping(t)
 	h, st, w, u := orgSignedIn(t)
 	ctx := context.Background()
@@ -445,7 +505,7 @@ func TestOrgPersonWithoutABindingIsRefused(t *testing.T) {
 			t.Fatalf("after unbind: %d %s", r.Code, r.Body)
 		}
 		var n int
-		if err := st.DB().QueryRow("SELECT count(*) FROM user_tokens WHERE user_id=?", u.ID.String()).Scan(&n); err != nil || n != 0 {
+		if err := st.DB().QueryRow(orgSQL("SELECT count(*) FROM user_tokens WHERE user_id=?"), u.ID.String()).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("tokens survived the unbind: %d %v", n, err)
 		}
 	})
@@ -453,6 +513,10 @@ func TestOrgPersonWithoutABindingIsRefused(t *testing.T) {
 
 // Signing in again after the binding is gone binds afresh.
 func TestOrgPersonSigningInAgainIsBound(t *testing.T) {
+	orgOnBothStores(t, testOrgPersonSigningInAgainIsBound)
+}
+
+func testOrgPersonSigningInAgainIsBound(t *testing.T) {
 	withOrgScoping(t)
 	op := newMockOP(t, "s3cret-value")
 	h, st := orgServer(t, op, nil)
@@ -470,26 +534,59 @@ func TestOrgPersonSigningInAgainIsBound(t *testing.T) {
 	}
 }
 
-// A person promoted to superadmin after being bound is unscoped from then on,
-// whatever the row says.
-func TestASuperadminIsUnscopedWhateverTheRowSays(t *testing.T) {
+// A person promoted to superadmin while they sign in through an
+// organization provider is refused from then on: the operator never signs in
+// through an organization's identity provider (ADR 0035), and a session from
+// before the promotion is not served either, scoped or unscoped.
+func TestASuperadminThroughAnOrgProviderIsRefused(t *testing.T) {
+	orgOnBothStores(t, testASuperadminThroughAnOrgProviderIsRefused)
+}
+
+func testASuperadminThroughAnOrgProviderIsRefused(t *testing.T) {
 	withOrgScoping(t)
 	h, st, w, u := orgSignedIn(t)
 	if err := st.SetUserRole(context.Background(), u.Name, RoleSuperadmin); err != nil {
 		t.Fatal(err)
 	}
-	who := whoami(t, h, w)
-	if who["role"] != RoleSuperadmin || who["tenant"] != "" || who["orgRole"] != "" {
-		t.Fatalf("whoami: %v", who)
+	if r := withCookie(h, "GET", "/api/whoami", oauthSession(w), nil); r.Code != 401 {
+		t.Fatalf("a superadmin's org-provider session was served: %d %s", r.Code, r.Body)
+	}
+}
+
+// A provider a person is bound to that is no longer configured — renamed or
+// removed — is a refusal, never an unscoped session: with a binding, and
+// without one.
+func TestOrgPersonOfAnUnknownProviderIsRefused(t *testing.T) {
+	orgOnBothStores(t, testOrgPersonOfAnUnknownProviderIsRefused)
+}
+
+func testOrgPersonOfAnUnknownProviderIsRefused(t *testing.T) {
+	withOrgScoping(t)
+	for _, unbind := range []bool{false, true} {
+		h, st, w, _ := orgSignedIn(t)
+		execSQL(t, st, "UPDATE users SET auth_provider='sso-renamed' WHERE auth_provider='sso'")
+		if unbind {
+			execSQL(t, st, "DELETE FROM user_tenants")
+		}
+		if r := withCookie(h, "GET", "/api/whoami", oauthSession(w), nil); r.Code != 401 {
+			t.Fatalf("unbound=%v: a person of a provider no longer configured was served: %d %s", unbind, r.Code, r.Body)
+		}
 	}
 }
 
 // A failure reading the binding fails the request; it is never read as
 // "no organization".
 func TestAUserTenantStoreErrorFailsTheRequest(t *testing.T) {
+	orgOnBothStores(t, testAUserTenantStoreErrorFailsTheRequest)
+}
+
+func testAUserTenantStoreErrorFailsTheRequest(t *testing.T) {
 	withOrgScoping(t)
 	h, st, w, _ := orgSignedIn(t)
-	execSQL(t, st, "DROP TABLE user_tenants")
+	// The binding becomes unreadable; put back after, so the next fixture's
+	// reset finds the table.
+	execSQL(t, st, "ALTER TABLE user_tenants RENAME TO user_tenants_gone")
+	t.Cleanup(func() { _, _ = st.DB().Exec("ALTER TABLE user_tenants_gone RENAME TO user_tenants") })
 	if r := withCookie(h, "GET", "/api/whoami", oauthSession(w), nil); r.Code != 401 {
 		t.Fatalf("whoami with the binding unreadable: %d %s", r.Code, r.Body)
 	}
@@ -498,10 +595,23 @@ func TestAUserTenantStoreErrorFailsTheRequest(t *testing.T) {
 // A binding that fails at the store leaves neither the account the sign-in
 // made nor the tenant it would have created.
 func TestABindingStoreErrorLeavesNoOrphans(t *testing.T) {
+	orgOnBothStores(t, testABindingStoreErrorLeavesNoOrphans)
+}
+
+func testABindingStoreErrorLeavesNoOrphans(t *testing.T) {
 	withOrgScoping(t)
 	op := newMockOP(t, "s3cret-value")
 	h, st := orgServer(t, op, nil)
-	execSQL(t, st, "CREATE TRIGGER refuse_bind BEFORE INSERT ON user_tenants BEGIN SELECT RAISE(ABORT, 'refused'); END")
+	if orgStoreKind == "pg" {
+		execSQL(t, st, "CREATE FUNCTION refuse_bind() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$")
+		execSQL(t, st, "CREATE TRIGGER refuse_bind BEFORE INSERT ON user_tenants FOR EACH ROW EXECUTE FUNCTION refuse_bind()")
+		t.Cleanup(func() {
+			_, _ = st.DB().Exec("DROP TRIGGER IF EXISTS refuse_bind ON user_tenants")
+			_, _ = st.DB().Exec("DROP FUNCTION IF EXISTS refuse_bind()")
+		})
+	} else {
+		execSQL(t, st, "CREATE TRIGGER refuse_bind BEFORE INSERT ON user_tenants BEGIN SELECT RAISE(ABORT, 'refused'); END")
+	}
 	idClaims(op, map[string]any{"tid": "acme"})
 	w, _ := oauthFlow(t, h, "sso", nil)
 	if w.Code == 303 || oauthSession(w) != "" {
@@ -519,6 +629,10 @@ func TestABindingStoreErrorLeavesNoOrphans(t *testing.T) {
 // The browser's refresh path (an expired access cookie, a live refresh
 // cookie) builds the Subject through the same helper: Tenant comes back.
 func TestTheRefreshPathCarriesTheTenant(t *testing.T) {
+	orgOnBothStores(t, testTheRefreshPathCarriesTheTenant)
+}
+
+func testTheRefreshPathCarriesTheTenant(t *testing.T) {
 	withOrgScoping(t)
 	h, _, w, _ := orgSignedIn(t)
 	refresh := ""
@@ -548,6 +662,10 @@ func TestTheRefreshPathCarriesTheTenant(t *testing.T) {
 // their organization, read from the store on every request: a role change
 // shows on the next request, and a binding removed refuses it.
 func TestADeviceTokenReadsTheTenantPerRequest(t *testing.T) {
+	orgOnBothStores(t, testADeviceTokenReadsTheTenantPerRequest)
+}
+
+func testADeviceTokenReadsTheTenantPerRequest(t *testing.T) {
 	withOrgScoping(t)
 	h, st, w, u := orgSignedIn(t)
 	ctx := context.Background()

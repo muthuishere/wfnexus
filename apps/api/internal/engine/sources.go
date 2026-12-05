@@ -42,6 +42,10 @@ var safeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 // templatesSource is the source name the shipped templates load under.
 const templatesSource = "templates"
 
+// TemplatesSource is templatesSource for the api package: the shipped
+// templates belong to no tenant (#189).
+const TemplatesSource = templatesSource
+
 func (e *Engine) Sources() []workflow.Source {
 	out := []workflow.Source{{Name: "local", Dir: e.cfg.WorkflowsDir}}
 	// The templates the platform ships. They are loaded by the same loader as
@@ -282,10 +286,21 @@ func (e *Engine) ForgetRepo(name string) error {
 	if len(keep) == len(list) {
 		return fmt.Errorf("no imported source named %q", name)
 	}
+	// The state of its workflows, read while they are still loaded.
+	var keys []string
+	for k, d := range e.Definitions() {
+		if d.Source == name && !strings.Contains(k, "/") {
+			keys = append(keys, e.workflowStateKeys(context.Background(), k)...)
+		}
+	}
 	if err := e.writeSources(keep); err != nil {
 		return err
 	}
-	return e.ReloadDefinitions()
+	if err := e.ReloadDefinitions(); err != nil {
+		return err
+	}
+	e.forgetState(context.Background(), keys, []string{name})
+	return nil
 }
 
 // cloneOrUpdate clones, or fetches into an existing clone.
