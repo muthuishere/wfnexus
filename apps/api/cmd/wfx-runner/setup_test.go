@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/catalog"
 	"github.com/muthuishere/wfnexus/apps/api/internal/engine"
+	"github.com/muthuishere/wfnexus/apps/api/internal/runnerhome"
 )
 
 func resetSetupHooks(t *testing.T) {
@@ -333,5 +335,28 @@ func TestAnUnknownLoginIsNotInvented(t *testing.T) {
 	}
 	if !strings.Contains(rep.Outcomes[0].Detail, "not guessing") {
 		t.Fatalf("the miss was not said plainly: %+v", rep.Outcomes[0])
+	}
+}
+
+func TestRunnerRecordsItsOwnPidAndRemovesOnlyThat(t *testing.T) {
+	t.Setenv("WFX_RUNNER_HOME", t.TempDir())
+	cleanup := writePidFile()
+	b, err := os.ReadFile(runnerhome.PidPath())
+	if err != nil || strings.TrimSpace(string(b)) != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("pid file = %q, %v; want this process's pid", b, err)
+	}
+	cleanup()
+	if _, err := os.Stat(runnerhome.PidPath()); !os.IsNotExist(err) {
+		t.Fatalf("the pid file outlived its runner: %v", err)
+	}
+
+	// A newer runner's pid file is not removed by an older one exiting.
+	cleanup = writePidFile()
+	if err := os.WriteFile(runnerhome.PidPath(), []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if _, err := os.Stat(runnerhome.PidPath()); err != nil {
+		t.Fatalf("removed a pid file that names another process: %v", err)
 	}
 }

@@ -274,6 +274,7 @@ func usage() {
   wfx new <template> --as <name>   copy one into a workflow of your own
   wfx adapters                     agents wfnexus drives over ACP (devin, opencode, codex) and whether each is installed
   wfx models <provider> [--free]   the models an acp provider's agent offers, asked live
+  wfx worker stop [id|name]        stop THIS machine's runner and remove it from the pool
   wfx workers                      machines in the pool, and the line that adds another
   wfx workers rm <id>              forget a machine
   wfx workers rotate               new join token; machines already joined keep working
