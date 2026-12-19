@@ -187,10 +187,23 @@ func compileGuardrails(rules []workflow.Guardrail) []agents.Guardrail {
 			if len(rule.ArgsContain) == 0 {
 				return rule.Reason
 			}
-			blob := strings.ToLower(argText(ev.Args))
+			args := ev.Args
+			if cmd, ok := ev.Args["command"].(string); ok && ev.Name == "bash" {
+				args = map[string]any{"command": stripShellComments(cmd)}
+			}
+			blob := strings.ToLower(argText(args))
 			for _, needle := range rule.ArgsContain {
-				if strings.Contains(blob, strings.ToLower(needle)) {
+				if boundedContains(blob, strings.ToLower(needle)) {
 					return rule.Reason
+				}
+			}
+			// bash: also judge the parsed command line, so option shuffling,
+			// env prefixes, wrappers and tabs cannot step around a needle.
+			if ev.Name == "bash" {
+				if cmd, _ := ev.Args["command"].(string); cmd != "" {
+					if why := shellMatches(parseShell(cmd, 0), rule.ArgsContain); why != "" {
+						return rule.Reason + " (refused: " + why + ")"
+					}
 				}
 			}
 			return ""
