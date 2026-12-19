@@ -17,7 +17,7 @@ import (
 
 // `wfx eval` — the portability matrix (ADR 0019).
 //
-//	wfx eval mock-demo --corpus workflows/mock-demo.eval.yaml --providers mock,ollama-http
+//	wfx eval my-workflow --corpus my-workflow.eval.yaml --providers mock,ollama-http
 //
 // IT RUNS IN THIS PROCESS, not through the server API — the one verb besides
 // `wfx judge` that does, and for the same reason. Every other verb (`run`,

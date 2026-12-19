@@ -1,7 +1,8 @@
 # THE CHEAPEST WORKFLOW THERE IS. No model is called, so it costs nothing.
 # Reach for this shape whenever a command can answer the question.
+# Read-only checks; no write/act step needs approval.
 name: example-checks
-description: Three independent checks, run at once, no model involved.
+description: Five independent build, test, vet, race and formatting checks; no model involved.
 on:
   workflow_dispatch:
   repository_dispatch: { types: [push] }
@@ -27,4 +28,15 @@ jobs:
     steps:
       - id: lint
         run: go vet ./...
+        output_schema: *run_out
+  race:
+    steps:
+      - id: race
+        run: go test -race ./...
+        timeout_sec: 900
+        output_schema: *run_out
+  format:
+    steps:
+      - id: format
+        run: test -z "$(gofmt -l .)"
         output_schema: *run_out

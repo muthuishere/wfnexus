@@ -9,6 +9,8 @@ export const href = {
   projects: () => '#/projects',
   project: (p: string) => `#/projects/${e(p)}`,
   newWorkflow: (p: string) => `#/projects/${e(p)}/+new`,
+  /** the three-step start: a sentence or a template, dry run, publish */
+  easyWorkflow: (p: string) => `#/projects/${e(p)}/+easy`,
   fromTemplate: (p: string) => `#/projects/${e(p)}/+template`,
   workflow: (p: string, w: string) => `#/projects/${e(p)}/${e(w)}`,
   edit: (p: string, w: string) => `#/projects/${e(p)}/${e(w)}/edit`,

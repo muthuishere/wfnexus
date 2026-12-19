@@ -1,0 +1,26 @@
+{
+  "name": "Support triage (AI)",
+  "nodes": [
+    {"name": "When clicking Test", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1, "parameters": {}},
+    {"name": "Get tickets", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "parameters": {"url": "https://desk.example.com/api/tickets?state=open"}},
+    {"name": "Summarize", "type": "@n8n/n8n-nodes-langchain.chainLlm", "typeVersion": 1.4,
+     "parameters": {"promptType": "define", "text": "=Summarize these tickets in five bullets:\n{{ $json.tickets }}",
+       "messages": {"messageValues": [{"type": "SystemMessagePromptTemplate", "message": "You are a terse support lead."}]}}},
+    {"name": "OpenAI Chat Model", "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi", "typeVersion": 1, "parameters": {"model": {"value": "gpt-4o-mini"}},
+     "credentials": {"openAiApi": {"id": "3", "name": "OpenAI prod"}}},
+    {"name": "Triage Agent", "type": "@n8n/n8n-nodes-langchain.agent", "typeVersion": 1.7,
+     "parameters": {"promptType": "define", "text": "Decide which tickets need an engineer today and say why.", "options": {"systemMessage": "You are an on-call triage agent. Be conservative."}}},
+    {"name": "Anthropic Chat Model", "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic", "typeVersion": 1, "parameters": {"model": "claude-sonnet"}},
+    {"name": "Window Buffer Memory", "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow", "typeVersion": 1, "parameters": {}},
+    {"name": "Calculator", "type": "@n8n/n8n-nodes-langchain.toolCalculator", "typeVersion": 1, "parameters": {}}
+  ],
+  "connections": {
+    "When clicking Test": {"main": [[{"node": "Get tickets", "type": "main", "index": 0}]]},
+    "Get tickets": {"main": [[{"node": "Summarize", "type": "main", "index": 0}]]},
+    "Summarize": {"main": [[{"node": "Triage Agent", "type": "main", "index": 0}]]},
+    "OpenAI Chat Model": {"ai_languageModel": [[{"node": "Summarize", "type": "ai_languageModel", "index": 0}]]},
+    "Anthropic Chat Model": {"ai_languageModel": [[{"node": "Triage Agent", "type": "ai_languageModel", "index": 0}]]},
+    "Window Buffer Memory": {"ai_memory": [[{"node": "Triage Agent", "type": "ai_memory", "index": 0}]]},
+    "Calculator": {"ai_tool": [[{"node": "Triage Agent", "type": "ai_tool", "index": 0}]]}
+  }
+}

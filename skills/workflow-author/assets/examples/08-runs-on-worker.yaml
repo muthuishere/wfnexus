@@ -1,4 +1,5 @@
 # WORK THAT MUST HAPPEN ON A PARTICULAR MACHINE.
+# Build and read-only review; no agent write/act step needs approval.
 #
 # `runs-on:` is a LABEL, never a machine. Somebody ran `wfx-runner join
 # --labels windows` on a box and that box now takes these steps, with the
@@ -62,3 +63,44 @@ jobs:
             equals: environment
             action: needs_input
             message: "Looks like the build machine, not the change: {{ .Output.detail }}"
+
+  review:
+    runs-on: windows
+    needs: [build, explain]
+    steps:
+
+      - id: inspect
+        tools: [read, grep, glob]
+        budget: { max_turns: 10 }
+        prompt: >-
+          Inspect the build configuration and build output from {{ .Steps.build.compile.stdout }}. Identify missing compiler, SDK or project prerequisites.
+        output_schema:
+          type: object
+          additionalProperties: false
+          required: [summary]
+          properties:
+            summary: { type: string }
+
+      - id: plan
+        tools: [read, grep, glob]
+        budget: { max_turns: 10 }
+        prompt: >-
+          Using {{ .Steps.review.inspect.summary }}, propose specific commands to repair the build on this worker. Do not change machine configuration.
+        output_schema:
+          type: object
+          additionalProperties: false
+          required: [summary]
+          properties:
+            summary: { type: string }
+
+      - id: report
+        tools: [read, grep, glob]
+        budget: { max_turns: 10 }
+        prompt: >-
+          Prepare an operator handoff from {{ .Steps.review.plan.summary }} including the original build exit code {{ .Steps.build.compile.exitCode }} and safe retest commands.
+        output_schema:
+          type: object
+          additionalProperties: false
+          required: [summary]
+          properties:
+            summary: { type: string }

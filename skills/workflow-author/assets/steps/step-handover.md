@@ -1,5 +1,9 @@
 # hand over
 
+Before handover, require passing `wfx lint <file>` and `wfx dryrun <workflow>`
+for the exact draft, with at least five real steps and no padding. Include
+the real-step count and both check results. Refuse to hand over fewer.
+
 You are handing back confidence, not a file. Four things, short:
 
 **1. What it does** — the steps in order, in their words, not field names.
@@ -19,6 +23,7 @@ you cheaply.
 Then say what it costs — the dry run's ceiling — and how to run it:
 
 ```
+wfx lint <file>       # at least five real steps
 wfx dryrun <name>     # free, again, whenever they change it
 wfx run <name> -f     # follow it
 ```

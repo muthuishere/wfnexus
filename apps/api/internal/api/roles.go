@@ -109,7 +109,7 @@ func (s *Server) scopedAllows(r *http.Request) bool {
 		return name, sub
 	}
 	switch {
-	case !read && (strings.HasPrefix(path, "/api/bundles") || path == "/api/workflows/validate" ||
+	case !read && (strings.HasPrefix(path, "/api/bundles") || path == "/api/workflows/validate" || path == "/api/workflows/import/n8n" ||
 		path == "/api/dryrun" || strings.HasPrefix(path, "/api/proposals") ||
 		(strings.HasPrefix(path, "/api/templates/") && strings.HasSuffix(path, "/copy"))):
 		return s.adminAnywhere(r)

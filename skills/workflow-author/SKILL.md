@@ -56,9 +56,53 @@ you to.
 | "here is my script / Actions file" | **convert** | `assets/steps/step-convert.md` |
 | "look at this draft" | **review** | `assets/steps/step-review.md` |
 
+An n8n workflow is a **convert** with a head start: `wfx import n8n <export.json> --name <name>`
+writes a draft `<name>.yaml` and prints a warning for everything it could not carry over
+(`--out -` prints it, `--json` for JSON). It is a draft, not a 1:1 migration: credentials are
+never imported, unknown nodes and complex n8n expressions become placeholders to rewrite, a
+webhook trigger is not converted, and outward-facing nodes arrive with `requires_approval: true`.
+Read every warning with the user, then review and dry run it like any other draft
+(`docs/import-n8n.md`).
+
 Every mode ends the same way: `assets/steps/step-dryrun.md`, then
-`assets/steps/step-handover.md`. A draft you have not dry run is not finished, and a
+`assets/steps/step-handover.md`. A draft that has not passed lint and dryrun is not finished, and a
 hand-over without its assumptions is not honest.
+
+## Owner rule: at least five real steps
+
+Never hand over a workflow with fewer than **5 real steps**. In every mode,
+start with gather (read/fetch inputs) → decide (judge or agent analysis) → act
+(the write, with `requires_approval: true`) → verify (re-read or test the
+result) → report (a useful summary/output). Add more where the work needs it.
+Keep the interview about their work; explain this shape in their words.
+
+Use exactly the definition in `wfx lint`: count statically defined actions
+following module expansion and job flattening, including nested loop bodies
+once, regardless of iteration counts or conditional guards. An approval gate,
+agent (`prompt`/`soul`), `judge`, `send`, child `start`, or meaningful `run`
+counts. An approval and its action together count once. A container alone
+counts zero unless it has an approval gate. Empty actions and scripts made
+solely of echo/printf/sleep/true/false/:/exit/rem/set do not count. Redirection
+or command substitution can count as work, but are never a licence to pad.
+
+**Padding is forbidden.** No echo/sleep steps, cosmetic splits, redundant
+checks or invented busywork to reach five. Each step must advance the actual
+work. If the person insists on fewer, explain that the owner's rule requires
+at least five real steps and refuse to hand over that workflow. If the job
+cannot justify five, recommend a script or CI job instead.
+
+Before handover run **both** `wfx lint <file>` and `wfx dryrun <workflow>` on
+your own exact draft; fix and repeat until both pass. `wf_dryrun` can help
+while drafting, but does not replace either final CLI check. Dryrun addresses
+a workflow loaded by name on the selected host: use an isolated local server
+for the draft, not an older installed definition with the same name. Never
+install or run a workflow on a remote host without authorization.
+
+Worked example: `assets/examples/11-local-manifest-review.yaml` gathers the
+local manifest, analyses it, writes an approved review artifact, verifies that
+artifact and reports the evidence. Its inputs and artifact are local files;
+the agent steps use the configured provider. Lint and dryrun call no model.
+Follow its five-step shape, adapting the contracts to the person's work.
 
 ## Choose the cheapest thing that answers the question
 
@@ -85,7 +129,8 @@ with no reason to exist.
 A step's output dies with its run. A workflow that runs every fifteen minutes
 and remembers nothing re-reads the world every fifteen minutes — so before you
 write a `schedule:`, ask what "since last time" means here, and give it a
-watermark:
+watermark. This fragment illustrates state syntax, not a complete workflow;
+the worked example below has six real steps:
 
 ```yaml
 - id: fetch
@@ -153,8 +198,10 @@ gate fires, or that a step can satisfy its own schema — and those are what
 actually go wrong. So run it once, cheaply, before anyone else does:
 
 ```sh
+wfx lint my-workflow.yaml                  # at least five real steps, no padding
 wfx dryrun my-workflow                     # free: structure, budgets, env names, PATH
 wfx apply my-workflow.yaml                 # install it
+wfx workflow publish my-workflow.yaml --schedule "every weekday 9am"   # or: dry-run gate, install, schedule, verify in one
 wfx run my-workflow -i key=value -f        # a real run, following the log
 ```
 

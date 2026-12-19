@@ -1,6 +1,7 @@
 # A SUB-AGENT KEEPS RESEARCH OUT OF THE PARENT'S CONTEXT. The explorer reads
 # and reports; the parent decides. Use a team when one step would otherwise
 # fill its whole context with code it read once.
+# Read-only research; no write/act step needs approval.
 name: example-team
 description: An agent that delegates reading to an explorer it may call.
 on: { workflow_dispatch: {} }
@@ -31,3 +32,51 @@ steps:
       properties:
         answer:   { type: string }
         evidence: { type: array, items: { type: string }, description: "file:line for each claim" }
+
+  - id: check-evidence
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Independently verify each source citation and factual claim in {{ .Steps.answer.answer }} and identify missing support.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: trace-callers
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Trace the callers of the symbols relevant to {{ .Input.question }}. Explain any behavior the original answer missed.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: reconcile
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Resolve disagreements between {{ .Steps.check-evidence.summary }} and {{ .Steps.trace-callers.summary }} by reading the source. Produce a corrected answer.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: report
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Write the final answer to {{ .Input.question }} from {{ .Steps.reconcile.summary }}, with citations and explicitly stated limits.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }

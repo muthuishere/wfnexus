@@ -4,7 +4,7 @@
 says so. This package produces that table ([ADR 0019](../../../../docs/adr/0019-evals-are-the-proof-of-portability.md)).
 
 ```bash
-wfx eval mock-demo --corpus examples/evals/mock-demo.eval.yaml --providers mock,ollama-http,sonnet
+wfx eval my-workflow --corpus my-workflow.eval.yaml --providers mock,ollama-http,sonnet
 ```
 
 ```
@@ -23,7 +23,7 @@ cost                              $0.00     $0.00         $0.09
 ## Corpus
 
 ```yaml
-workflow: mock-demo
+workflow: my-workflow
 cases:
   - name: survey-reports-a-graded-finding
     input: {title: "…"}          # the run's input, as `wfx run -i` would give it

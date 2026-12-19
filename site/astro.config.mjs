@@ -40,6 +40,8 @@ export default defineConfig({
 						{ label: 'Overview', slug: 'index' },
 						{ label: 'Quickstart', slug: 'quickstart' },
 						{ label: 'Get started with an agent', slug: 'agent-start' },
+						{ label: 'Author, check and ship', slug: 'authoring' },
+						{ label: 'Import from n8n', slug: 'import-n8n' },
 						{ label: 'Demo video', slug: 'demo' },
 						{ label: 'Self-host on one Linux box', slug: 'self-host' },
 						{ label: 'Kubernetes with Helm', slug: 'kubernetes-helm' },

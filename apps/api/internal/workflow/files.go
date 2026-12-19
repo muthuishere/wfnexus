@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -98,6 +99,24 @@ func (f File) MarshalJSON() ([]byte, error) {
 	}{f.Path, len(f.Body), f.Mode, f.Body})
 }
 
+// UnmarshalJSON reads what MarshalJSON writes, and ignores the derived `size`
+// so a listing sent back as it was received is not refused as an unknown key.
+func (f *File) UnmarshalJSON(b []byte) error {
+	var in struct {
+		Path string `json:"path"`
+		Size *int   `json:"size"`
+		Mode uint32 `json:"mode"`
+		Body []byte `json:"body"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		return err
+	}
+	*f = File{Path: in.Path, Mode: in.Mode, Body: in.Body}
+	return nil
+}
+
 // Clone deep-copies a workflow's files, so a COPY of a workflow never shares
 // bytes with the workflow it came from. Two definitions aliasing one slice is
 // the kind of thing that works until something edits one of them.
@@ -125,13 +144,13 @@ const (
 // definition and every file beside it. `wfx apply <dir>/workflow.yaml` sends
 // both, so saving a folder-form workflow never drops its scripts.
 func ReadWorkflowDir(dir string) (raw []byte, files []File, err error) {
-	raw, _, files, err = loadWorkflowDir(dir)
+	raw, _, files, err = loadWorkflowDir(dir, followLinks)
 	return raw, files, err
 }
 
 // loadWorkflowDir reads a directory-form workflow: its definition plus every
 // other file beside it.
-func loadWorkflowDir(dir string) (raw []byte, defPath string, files []File, err error) {
+func loadWorkflowDir(dir string, rule linkRule) (raw []byte, defPath string, files []File, err error) {
 	defPath = filepath.Join(dir, DefinitionFile)
 	if !fileExists(defPath) {
 		if alt := filepath.Join(dir, "workflow.yml"); fileExists(alt) {
@@ -139,6 +158,9 @@ func loadWorkflowDir(dir string) (raw []byte, defPath string, files []File, err 
 		} else {
 			return nil, "", nil, nil // not a workflow directory; ignored
 		}
+	}
+	if err = rule.check(defPath); err != nil {
+		return nil, "", nil, err
 	}
 	raw, err = os.ReadFile(defPath)
 	if err != nil {

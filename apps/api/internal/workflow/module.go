@@ -86,6 +86,12 @@ func (m *Module) Callable(name string) (*Task, bool) {
 	} else {
 		return nil, false
 	}
+	if m.Name == "browser" && name != "browser.read" && name != "browser.act" {
+		t.Steps = append([]Step(nil), t.Steps...)
+		for i := range t.Steps {
+			t.Steps[i].BrowserWeb = true
+		}
+	}
 	t.Version, t.Module = m.Version, m.Name
 	return &t, true
 }
@@ -236,6 +242,17 @@ func WithModules(mods []*Module) LoadOption {
 			o.modules = map[string]*Task{}
 		}
 		for _, m := range mods {
+			// web.* is the public read-only vocabulary of the existing browser
+			// module, not a second module or browser implementation.
+			if m.Name == "browser" {
+				for alias, command := range map[string]string{"search": "search", "open": "open", "read": "page", "extract": "extract", "screenshot": "screenshot"} {
+					if task, ok := m.Callable("browser." + command); ok {
+						if _, exists := o.modules["web."+alias]; !exists {
+							o.modules["web."+alias] = task
+						}
+					}
+				}
+			}
 			// A service is configured, not expanded into steps.
 			for _, n := range m.CommandNames() {
 				if _, dup := o.modules[n]; !dup {

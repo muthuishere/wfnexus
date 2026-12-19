@@ -1,0 +1,21 @@
+{
+  "name": "Daily Status -> Slack",
+  "settings": {"timezone": "Europe/Berlin"},
+  "nodes": [
+    {"name": "Every morning", "type": "n8n-nodes-base.scheduleTrigger", "typeVersion": 1.2, "position": [0, 0],
+     "parameters": {"rule": {"interval": [{"field": "days", "triggerAtHour": 9, "triggerAtMinute": 30}]}}},
+    {"name": "Fetch status", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [200, 0],
+     "parameters": {"method": "GET", "url": "https://status.example.com/api/v2/summary.json",
+       "sendHeaders": true,
+       "headerParameters": {"parameters": [{"name": "Accept", "value": "application/json"}, {"name": "Authorization", "value": "Bearer sk-live-SUPERSECRET123"}]},
+       "sendQuery": true,
+       "queryParameters": {"parameters": [{"name": "page", "value": "1"}]}}},
+    {"name": "Post to Slack", "type": "n8n-nodes-base.slack", "typeVersion": 2.2, "position": [400, 0],
+     "parameters": {"resource": "message", "operation": "post", "select": "channel", "channelId": {"value": "#ops"}, "text": "=Status today: {{ $json.status.description }}"},
+     "credentials": {"slackApi": {"id": "17", "name": "Ops Slack bot"}}}
+  ],
+  "connections": {
+    "Every morning": {"main": [[{"node": "Fetch status", "type": "main", "index": 0}]]},
+    "Fetch status": {"main": [[{"node": "Post to Slack", "type": "main", "index": 0}]]}
+  }
+}

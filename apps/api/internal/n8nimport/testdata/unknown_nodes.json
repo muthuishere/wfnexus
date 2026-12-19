@@ -1,0 +1,23 @@
+{
+  "name": "Leads to sheet & mail",
+  "nodes": [
+    {"name": "Poll CRM", "type": "n8n-nodes-base.hubspotTrigger", "typeVersion": 1, "parameters": {"eventsUi": {"eventValues": [{"name": "contact.creation"}]}}},
+    {"name": "Read feed", "type": "n8n-nodes-base.rssFeedRead", "typeVersion": 1, "parameters": {"url": "https://blog.example.com/feed.xml"}},
+    {"name": "Append row", "type": "n8n-nodes-base.googleSheets", "typeVersion": 4.5,
+     "parameters": {"operation": "append", "documentId": {"value": "1AbCdEf"}, "sheetName": {"value": "Leads"}, "columns": {"value": {"email": "={{ $json.email }}"}}},
+     "credentials": {"googleSheetsOAuth2Api": {"id": "9", "name": "Sheets (marketing)"}}},
+    {"name": "Send welcome mail", "type": "n8n-nodes-base.emailSend", "typeVersion": 2.1,
+     "parameters": {"fromEmail": "hello@example.com", "toEmail": "={{ $json.email }}", "subject": "Welcome", "text": "Glad you are here.", "options": {"password": "smtp-pass-PLAINTEXT"}},
+     "credentials": {"smtp": {"id": "4", "name": "SMTP relay"}}},
+    {"name": "Route", "type": "n8n-nodes-base.switch", "typeVersion": 3,
+     "parameters": {"rules": {"values": [{"outputKey": "vip", "conditions": {"conditions": [{"leftValue": "={{ $json.tier }}", "rightValue": "vip", "operator": {"type": "string", "operation": "equals"}}]}}, {"outputKey": "rest"}]}}},
+    {"name": "Page sales", "type": "n8n-nodes-base.telegram", "typeVersion": 1.2, "parameters": {"chatId": "-100123", "text": "VIP lead"}},
+    {"name": "Some Custom Thing", "type": "n8n-nodes-community.frobnicate", "typeVersion": 1, "parameters": {"mode": "wild"}}
+  ],
+  "connections": {
+    "Poll CRM": {"main": [[{"node": "Read feed", "type": "main", "index": 0}]]},
+    "Read feed": {"main": [[{"node": "Append row", "type": "main", "index": 0}]]},
+    "Append row": {"main": [[{"node": "Send welcome mail", "type": "main", "index": 0}, {"node": "Route", "type": "main", "index": 0}]]},
+    "Route": {"main": [[{"node": "Page sales", "type": "main", "index": 0}], [{"node": "Some Custom Thing", "type": "main", "index": 0}]]}
+  }
+}

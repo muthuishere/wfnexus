@@ -374,6 +374,31 @@ Three binaries — `wfx-server`, `wfx`, `wfx-runner` — for linux, windows and 
 arm64. CI does exactly this on a tag and attaches the result to a GitHub Release; there is no
 separate release tool to learn.
 
+## Author, check and ship a workflow
+
+```bash
+wfx projects create shop && wfx projects use shop
+wfx workflow new daily-report --from "summarise open issues every morning"   # or --template t
+wfx workflow validate daily-report.yaml
+wfx lint daily-report.yaml                 # offline; a workflow needs at least five real steps
+wfx workflow dry-run daily-report.yaml
+wfx workflow publish daily-report.yaml --schedule "every weekday 9am"
+wfx approvals                              # runs waiting on you
+wfx results <run-id>                       # what a run produced
+```
+
+`publish` installs nothing unless the dry run passes. `wfx workflow push <file>` installs
+without the schedule. The web UI has the same path on a project's **New workflow** page, in
+three steps. The loader refuses keys it does not know and skips symlinks that leave a source.
+
+`wfx import n8n <file.json>` converts an n8n export into a workflow file; see
+[docs/import-n8n.md](docs/import-n8n.md). `wfx worker stop` stops this machine's runner by the
+pid it recorded in `runner.pid` and removes it from the pool.
+
+Bash guardrails match `args_contain` against the parsed command line on word boundaries, take
+`arg:X` needles for code given to an interpreter, and refuse a command they cannot judge. See
+[the field reference](skills/workflow-author/references/reference.md#guardrails).
+
 ## The dry run, which costs nothing
 
 `wfx dryrun <workflow>` answers "would this run **here**" without a model call, a clone, or a write.
@@ -605,6 +630,10 @@ workflow carrying `template:`, loaded and validated by the same code as everythi
 template that would not run is caught at boot rather than by the first person who copies it. A
 project ships its own the same way.
 
+Coming from n8n? `wfx import n8n <export.json>` converts an n8n workflow export into a draft
+workflow to review, with a warning for everything it could not carry over:
+[`docs/import-n8n.md`](docs/import-n8n.md).
+
 A server that wants none of them sets `templates: off` in its config (or `WFX_TEMPLATES=off`):
 the templates source is not loaded at all, so no gallery and no `BROKEN` template lines at boot.
 
@@ -756,6 +785,7 @@ State: `workflow_runs` → `step_runs` (status, attempts, turns, validated `outp
 ```
 GET  /api/workflows                    POST /api/workflows/reload
 POST /api/workflows/{name}/runs        GET  /api/runs            GET /api/runs/{id}
+POST /api/workflows/import/n8n         an n8n export in, {name, yaml, definition, warnings, nodes, steps} out; saves nothing
 GET  /api/runs/{id}/events             SSE, ?after=<id> replays the backlog
 POST /api/runs/{id}/approve|reject|input|retry|cancel
 GET  /api/workers                      the pool + the join command

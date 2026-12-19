@@ -1,0 +1,89 @@
+name: order-intake
+description: 'Imported from n8n workflow "Order intake". Review each step before running it: see the import warnings.'
+"on":
+  repository_dispatch:
+    types:
+      - order-intake
+  workflow_dispatch: null
+input_schema:
+  type: object
+steps:
+  - id: load_order
+    name: Load order
+    run: |-
+      : "${N8N_EXPR_1:?N8N_EXPR_1 stands for an n8n expression the importer could not translate, see the import warnings}"
+      curl --fail-with-body --silent --show-error --location -X GET \
+        "https://shop.example.com/api/orders/${N8N_EXPR_1}"
+  - id: is_large_order
+    name: Is large order?
+    needs:
+      - load_order
+    prompt: |
+      Decide one condition. This step replaces the n8n if node "Is large order?".
+
+      The condition, as n8n stored it:
+          {
+            "conditions": {
+              "combinator": "and",
+              "conditions": [
+                {
+                  "leftValue": "=[n8n expression: $json.total]",
+                  "operator": {
+                    "operation": "gt",
+                    "type": "number"
+                  },
+                  "rightValue": 1000
+                }
+              ]
+            }
+          }
+
+      Evaluate it against the data below and submit `result`: true when the condition holds, false when it does not. Do nothing else.
+
+      Data from the earlier steps:
+      load_order: {{ .Steps.load_order }}
+    output_schema:
+      additionalProperties: false
+      properties:
+        result:
+          description: true when the condition holds
+          type: boolean
+      required:
+        - result
+      type: object
+  - id: notify_crm
+    name: Notify CRM
+    needs:
+      - is_large_order
+    when:
+      - path: is_large_order.result
+        equals: true
+    requires_approval: true
+    run: |-
+      : "${N8N_EXPR_2:?N8N_EXPR_2 stands for an n8n expression the importer could not translate, see the import warnings}"
+      : "${N8N_EXPR_3:?N8N_EXPR_3 stands for an n8n expression the importer could not translate, see the import warnings}"
+      curl --fail-with-body --silent --show-error --location -X POST \
+        -H "X-Api-Key: ${N8N_HEADER_X_API_KEY}" \
+        -H "Content-Type: application/json" \
+        --data "{\"order\": \"${N8N_EXPR_2}\", \"priority\": \"high\", \"note\": \"it's \$5 \\\"big\\\"\", \"owner\": \"${N8N_EXPR_3}\"}" \
+        "https://crm.example.com/api/deals"
+  - id: log_small_order
+    name: Log small order
+    needs:
+      - is_large_order
+    when:
+      - path: is_large_order.result
+        equals: false
+    requires_approval: true
+    run: echo "small order" >> orders.log
+
+# --- warnings ---
+# trigger "Webhook" (webhook, path orders) has no listening URL in WFNexus: the workflow accepts an authenticated dispatch instead (`on.repository_dispatch`, event type "order-intake"). Point the caller at the WFNexus API, and read the payload from the run input; the n8n webhook path, method and response mode were not carried
+# node "Shape payload" (set) was dropped: it only reshaped data ({ "assignments": { "assignments": [ { "name": "priority", "type": "string", "value": "high" } ] } }); have the next step read the fields it needs from the earlier step's output
+# node "Load order": the n8n expression { { $json.body.orderId } } could not be translated; the command reads the shell variable N8N_EXPR_1 instead, and stops until you set it or rewrite the command
+# node "Is large order?": the n8n expression { { $json.total } } was left in the prompt as a note; the earlier steps' output is attached to the prompt instead
+# node "Is large order?" (if) became an agent step that evaluates the condition and submits `result`; the steps after it carry `when` on is_large_order.result. For a cheap exact check, replace it with a `run:` step and route on its exit code
+# node "Notify CRM": the value of header "X-Api-Key" was not copied (secrets stay out of workflow files); the step reads it from the environment variable N8N_HEADER_X_API_KEY
+# node "Notify CRM": the n8n expression { { $json.id } } could not be translated; the command reads the shell variable N8N_EXPR_2 instead, and stops until you set it or rewrite the command
+# node "Notify CRM": the n8n expression { { $node["Webhook"].json.body.owner } } could not be translated; the command reads the shell variable N8N_EXPR_3 instead, and stops until you set it or rewrite the command
+# node "Log small order" runs a shell command; it is approval-gated because the importer cannot tell whether it reaches outside the workspace. Remove `requires_approval` if it only reads

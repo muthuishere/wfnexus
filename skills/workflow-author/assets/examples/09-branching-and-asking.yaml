@@ -1,4 +1,5 @@
 # WHEN THE WORKFLOW DOES NOT KNOW, IT ASKS.
+# Read-only triage and answers; no write/act step needs approval.
 #
 # Three different ways of not knowing, and they are not interchangeable:
 #
@@ -87,3 +88,27 @@ steps:
       required: [reply]
       properties:
         reply: { type: string }
+
+  - id: verify
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Check each claim in {{ .Steps.answer.reply }} against the source. Identify unsupported statements and missing caveats.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: report
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Produce the final response using {{ .Steps.answer.reply }} and verification {{ .Steps.verify.summary }}. Include source citations and the next diagnostic action if unresolved.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }

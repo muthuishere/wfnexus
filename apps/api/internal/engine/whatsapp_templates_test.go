@@ -412,12 +412,22 @@ func TestWhatsAppMonitorAlertsWhenDeaf(t *testing.T) {
 func TestWhatsAppTemplatesDryRun(t *testing.T) {
 	names := []string{"whatsapp-sender", "whatsapp-monitor", "pingpong", "frontdesk", "load-context", "retrospective"}
 	defs := loadWATemplates(t, nil, names...)
-	if fd := defs["frontdesk"]; len(fd.Steps) == 0 || fd.Steps[0].ID != "ctx.gather" {
+	if fd := defs["frontdesk"]; len(fd.Steps) == 0 || fd.Steps[0].ID != "ctx.intake" {
 		t.Fatalf("frontdesk must embed load-context first, got %v", fd.Steps[0].ID)
 	}
 	// load-context's typed inputs (#82) resolve to their defaults in both forms.
 	for _, n := range []string{"frontdesk", "load-context"} {
-		s := defs[n].Steps[0]
+		gatherID := "gather"
+		if n == "frontdesk" {
+			gatherID = "ctx.gather"
+		}
+		var s workflow.Step
+		for _, step := range defs[n].Steps {
+			if step.ID == gatherID {
+				s = step
+				break
+			}
+		}
 		if strings.Contains(s.Run, ".Inputs.") || !strings.Contains(s.Run, `WFX_OUT="{{ .Const.out }}"`) || !strings.Contains(s.Run, `WFX_POLICY="{{ .Const.default_policy }}"`) ||
 			s.RunConst["out"] != "context.json" || s.RunConst["default_policy"] != "draft" {
 			t.Fatalf("%s: load-context inputs not substituted:\n%s %v", n, s.Run, s.RunConst)

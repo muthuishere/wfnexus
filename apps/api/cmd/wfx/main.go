@@ -112,12 +112,14 @@ func run(args []string) error {
 		return adapters()
 	case "models":
 		return providerModels(rest)
+	case "lint":
+		return lintCmd(rest)
 	case "dryrun":
 		return dryRun(rest)
 	case "eval":
 		return cmdEval(rest)
 	case "import":
-		return importRepo(rest)
+		return importCmd(rest)
 	case "projects", "project":
 		return projects(rest)
 	case "sources":
@@ -168,6 +170,10 @@ func run(args []string) error {
 		return memoryCmd(rest)
 	case "expose":
 		return exposeCmd(rest)
+	case "approvals", "approval":
+		return approvals(rest)
+	case "results", "result":
+		return results(rest)
 	case "prices":
 		return pricesCmd(rest)
 	case "templates", "template":
@@ -199,6 +205,9 @@ func shortUsage() {
   wfx apply <file.yaml>            install a workflow
   wfx doctor                       what is wired on this machine
   wfx login --url <host>           sign in to a host
+  wfx workflow new|validate|dry-run|publish   author a workflow (wfx help all)
+  wfx approvals                    runs waiting on you
+  wfx results <run-id>             what a run produced
   wfx profile create <name> --install <where>  get a server running and switch to it
   wfx server deploy <host> [--version vX]      install/upgrade a server over ssh (systemd --user, no sudo; auto-rollback)
   wfx server status|rollback <host>            what runs there / go back one release
@@ -226,6 +235,14 @@ func usage() {
   wfx login --url <host> --user N [--provider ldap-name]  sign in with a password (WFX_PASSWORD, prompt or stdin)
   wfx login --approve <code>       approve a sign-in code shown elsewhere (e.g. the web UI)
   wfx logout [--url <host>]        revoke this host's token and forget it locally
+  wfx projects create <name> | use <name>  start a project / remember one for workflow push and publish
+  wfx workflow new <name> [--template t | --from "what it should do"]  write a draft: a skeleton, a template, or the closest template to a sentence
+  wfx workflow validate <file>     check a draft; writes nothing
+  wfx workflow dry-run <file> [-i k=v]  would the draft run here? nothing is saved, no model is called
+  wfx workflow push <file> [--project p]  install the file (default: the project chosen by wfx projects use)
+  wfx workflow publish <file> [--schedule "every weekday 9am"] [-i k=v] [--project p] [--json]  dry-run gate, install, schedule, verify
+  wfx approvals [list] | approve|reject|answer <run-id>  what waits on you, and your reply
+  wfx results <run-id> [--step s] [--artifact name] [--json]  what a run produced
   wfx user ls | add NAME --role R | disable NAME | passwd [NAME] | role NAME R   users (admin)
   wfx member add|rm|ls USER --project P | --workflow W [--role R]   scoped roles
   wfx role ls                      the four roles
@@ -272,6 +289,7 @@ func usage() {
   wfx new <template> --as <name>   copy one into a workflow of your own
   wfx adapters                     agents wfnexus drives over ACP (devin, opencode, codex) and whether each is installed
   wfx models <provider> [--free]   the models an acp provider's agent offers, asked live
+  wfx worker stop [id|name]        stop THIS machine's runner and remove it from the pool
   wfx workers                      machines in the pool, and the line that adds another
   wfx workers rm <id>              forget a machine
   wfx workers rotate               new join token; machines already joined keep working
@@ -285,8 +303,10 @@ func usage() {
   wfx messages [--channel c] [--run id]  messages received on channels, newest first, with what each did
   wfx channels                     channels, which is the default, inbound or not, allow-list size, last receive error
   wfx channels receive <name>      poll an inbound channel now instead of waiting for its interval
+  wfx lint [path...]             validate local workflows; requires >= 5 real steps
   wfx dryrun <workflow> [-i k=v]   would it run here? no model, no repo, no writes
   wfx eval <workflow> --corpus f.yaml --providers a,b [--json]  the portability matrix: same workflow, N backends, pass/tokens/$
+  wfx import n8n <file.json|-> [--name <workflow-name>] [--out <file.yaml>] [--apply] [--json]  convert an n8n workflow export into a workflow file (--out - prints it; --force overwrites; --apply installs it)
   wfx judge -q q.yaml --items f.jsonl  calibrated typed questions per item (JEV); bands no|uncertain|yes
   wfx projects                     every project: workflows and run activity
   wfx project add <repo> [--as n] [--category c]  add a repo that has .wfx/workflows/
@@ -343,17 +363,52 @@ func call(method, path string, body any, out any) error {
 // tokenless WFX_API path sends none, which is exactly right against a loopback
 // server that has no authentication to satisfy.
 func callWith(target resolved, method, path string, body any, out any) error {
+	raw, err := rawWith(target, method, path, body)
+	if err != nil || out == nil {
+		return err
+	}
+	return json.Unmarshal(raw, out)
+}
+
+// apiError is a 4xx/5xx answer. The status is kept so a caller can tell "not
+// signed in" from "refused" without matching on text.
+type apiError struct {
+	Status int
+	Msg    string
+	// Hint is what to do next; shown after the message.
+	Hint string
+}
+
+func (e *apiError) Error() string {
+	if e.Hint != "" {
+		return e.Msg + " — " + e.Hint
+	}
+	return e.Msg
+}
+
+// signInHint is what a 401 means for this target: no credential at all, or one
+// the server no longer accepts (expired, or signed out elsewhere).
+func signInHint(target resolved) string {
+	login := "run `wfx login --url " + target.url + "`"
+	if target.token == "" {
+		return "not signed in to " + target.name + ": " + login
+	}
+	return "the sign-in for " + target.name + " was rejected (expired or signed out): " + login
+}
+
+// rawWith is the transport under callWith: the answer's body, or an error.
+func rawWith(target resolved, method, path string, body any) ([]byte, error) {
 	var rdr io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rdr = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequest(method, target.url+path, rdr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	// The CHANNEL a state change arrived through, recorded beside the actor so
@@ -364,23 +419,26 @@ func callWith(target resolved, method, path string, body any, out any) error {
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s — is the API running? (%s)", err, target.url)
+		return nil, fmt.Errorf("%s — is the API running? (%s)", err, target.url)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(res.Body)
 	if res.StatusCode >= 400 {
-		var e struct {
+		e := &apiError{Status: res.StatusCode}
+		var m struct {
 			Error string `json:"error"`
 		}
-		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
-			return fmt.Errorf("%s", e.Error)
+		if json.Unmarshal(raw, &m) == nil && m.Error != "" {
+			e.Msg = m.Error
+		} else {
+			e.Msg = fmt.Sprintf("%s: %s", res.Status, strings.TrimSpace(string(raw)))
 		}
-		return fmt.Errorf("%s: %s", res.Status, strings.TrimSpace(string(raw)))
+		if res.StatusCode == http.StatusUnauthorized {
+			e.Hint = signInHint(target)
+		}
+		return nil, e
 	}
-	if out == nil {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
+	return raw, nil
 }
 
 // ---- workflows -------------------------------------------------------------
@@ -1063,8 +1121,10 @@ func projects(args []string) error {
 	switch {
 	case len(args) >= 2 && (args[0] == "add" || args[0] == "import"):
 		return addProject(args[1:], false)
-	case len(args) >= 2 && args[0] == "new":
+	case len(args) >= 2 && (args[0] == "new" || args[0] == "create"):
 		return addProject(args[1:], true)
+	case len(args) >= 1 && (args[0] == "use" || args[0] == "current"):
+		return projectUse(args[1:])
 	case len(args) >= 2 && args[0] == "set":
 		cat := flagOf(args, "--category", "\x00")
 		if cat == "\x00" {
@@ -1706,3 +1766,113 @@ func (anyCatalog) MissingBuiltins([]string) []string    { return nil }
 func (anyCatalog) MissingProviders([]string) []string   { return nil }
 func (anyCatalog) MissingClassifiers([]string) []string { return nil }
 func (anyCatalog) MissingMcp([]string) []string         { return nil }
+
+// apply validates a YAML workflow and, when install is true, installs it.
+// readDefinition decodes a workflow file through the real definition type and
+// attaches the files beside a folder-form workflow. Shared by apply, validate
+// and the draft dry-run so the three read a file the same way.
+func readDefinition(path string) ([]byte, workflow.Definition, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, workflow.Definition{}, err
+	}
+	// Decode through the REAL definition type rather than a generic map: the
+	// YAML keys are snake_case and the API speaks the JSON names, so a map
+	// round trip silently drops every multi-word field (output_schema,
+	// requires_approval, max_turns…). Going through the struct means the two
+	// spellings are the same field by construction.
+	// Strict: a key the definition does not have (`runs_on:` for `runs-on:`)
+	// is an error naming its line, not a field silently dropped.
+	dp, err := workflow.DecodeYAMLStrict(raw)
+	if err != nil {
+		return nil, workflow.Definition{}, fmt.Errorf("%s: %w", path, err)
+	}
+	def := *dp
+	// A folder-form workflow is the YAML AND the files beside it: sending only
+	// the YAML saved a workflow whose scripts were gone.
+	if base := filepath.Base(path); base == workflow.DefinitionFile || base == "workflow.yml" {
+		_, files, err := workflow.ReadWorkflowDir(filepath.Dir(path))
+		if err != nil {
+			return nil, workflow.Definition{}, fmt.Errorf("%s: %w", path, err)
+		}
+		def.Files = files
+	}
+	return raw, def, nil
+}
+
+type dryReport struct {
+	Workflow string
+	OK       bool
+	Shape    string
+	Waves    [][]string
+	Steps    []struct {
+		ID, Kind, Provider, Model, Shell, Prompt, RunsOn string
+		Skills, Tools, Apps                              []string
+		MaxTurns, Wave, Workers                          int
+	}
+	Problems []struct {
+		Step, Field, Message string
+		Fatal                bool
+	}
+	Cost struct {
+		MaxTurns, MaxWallSec, AgentSteps, FreeSteps int
+		MaxToolCalls                                int64
+	}
+}
+
+func printDryRun(d dryReport) error {
+	fmt.Printf("%s — %s, %d steps\n\n", d.Workflow, d.Shape, len(d.Steps))
+	for i, wave := range d.Waves {
+		lead := fmt.Sprintf("wave %d", i+1)
+		if len(wave) > 1 {
+			lead += fmt.Sprintf(" (%d at once)", len(wave))
+		}
+		fmt.Printf("%-16s %s\n", lead, strings.Join(wave, ", "))
+	}
+
+	fmt.Printf("\n%-16s %-7s %-28s %s\n", "STEP", "KIND", "RUNS ON", "BUDGET")
+	for _, s := range d.Steps {
+		on := s.Model
+		if s.Kind == "run" {
+			// Where it runs is the label when it is placed on a machine, and
+			// the interpreter when it runs here. Both answer the same question.
+			on = s.Shell
+			if s.RunsOn != "" {
+				on = s.RunsOn + " (" + plural(s.Workers, "machine") + ")"
+			}
+		}
+		budget := "—"
+		if s.MaxTurns > 0 {
+			budget = fmt.Sprintf("%d turns", s.MaxTurns)
+		}
+		fmt.Printf("%-16s %-7s %-28s %s\n", s.ID, s.Kind, on, budget)
+		if len(s.Apps) > 0 {
+			fmt.Printf("%-16s %-7s uses %s with the logins of whoever starts the run\n", "", "", strings.Join(s.Apps, ", "))
+		}
+	}
+
+	fmt.Printf("\nceiling: %d model turns across %d agent step(s)", d.Cost.MaxTurns, d.Cost.AgentSteps)
+	if d.Cost.FreeSteps > 0 {
+		fmt.Printf("; %d step(s) call no model", d.Cost.FreeSteps)
+	}
+	fmt.Println()
+
+	if len(d.Problems) > 0 {
+		fmt.Printf("\n%d problem(s):\n", len(d.Problems))
+		for _, p := range d.Problems {
+			mark, where := "warning", p.Step
+			if p.Fatal {
+				mark = "FATAL  "
+			}
+			if where != "" && p.Field != "" {
+				where += "." + p.Field
+			}
+			fmt.Printf("  %s %-22s %s\n", mark, where, p.Message)
+		}
+	}
+	if !d.OK {
+		return fmt.Errorf("this workflow would not run here")
+	}
+	fmt.Println("\nwould run.")
+	return nil
+}

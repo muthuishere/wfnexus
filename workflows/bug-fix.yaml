@@ -31,7 +31,7 @@ steps:
     tools: [read, grep, glob, bash]
     budget: { max_turns: 15, max_tool_calls: 40, max_wall_sec: 300 }
 
-    # The judge runs BEFORE the agent: a fraction of a cent decides whether the
+    # The judge runs BEFORE the agent: one cheap classifier call decides whether the
     # report is worth an agent run at all.
     decide:
       state: |

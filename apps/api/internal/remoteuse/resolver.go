@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -33,6 +32,8 @@ import (
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/blob"
 	"github.com/muthuishere/wfnexus/apps/api/internal/bundle"
+	"github.com/muthuishere/wfnexus/apps/api/internal/gitx"
+	"github.com/muthuishere/wfnexus/apps/api/internal/skills"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
 )
 
@@ -44,6 +45,14 @@ const fetchTimeout = 2 * time.Minute
 type Resolver struct {
 	blob    blob.Store
 	rootDir string // where a fetched bundle's skills are materialised
+
+	// guard, when set, is asked before git touches a remote: it refuses an
+	// address that must not be fetched (a hosted server's SSRF guard) and
+	// returns the environment git runs with (https only, through the egress
+	// proxy).
+	guard func(ctx context.Context, remote string) ([]string, error)
+	// skillGuard: see SetSkillGuard.
+	skillGuard func(root string, names []string) error
 
 	// offline refuses to start git at all. Set by the caller for an air-gapped
 	// host; a warm cache still resolves, a cold one fails naming the cache.
@@ -64,6 +73,25 @@ type resolution struct {
 // New builds a resolver over the platform's blob store. rootDir is the engine's
 // BundleRootDir: one directory per bundle, prepended to the skill roots, which
 // is exactly what `wfx pull` already does (engine.PrependSkillRoot).
+// SetGuard installs the fetch guard (see the guard field); nil removes it.
+func (r *Resolver) SetGuard(g func(ctx context.Context, remote string) ([]string, error)) {
+	r.mu.Lock()
+	r.guard = g
+	r.mu.Unlock()
+}
+
+// SetSkillGuard installs the check a fetched bundle's skills pass BEFORE they
+// become a skill root: it is given the bundle's directory and the skill names it
+// carries, and an error refuses the bundle (the `use:` fails to resolve). The
+// skill registry is one server-wide, first-root-wins namespace, so without it a
+// workflow's remote bundle could carry a skill named like another source's and
+// shadow it (or be shadowed). nil removes it.
+func (r *Resolver) SetSkillGuard(g func(root string, names []string) error) {
+	r.mu.Lock()
+	r.skillGuard = g
+	r.mu.Unlock()
+}
+
 func New(bs blob.Store, rootDir string) *Resolver {
 	return &Resolver{blob: bs, rootDir: rootDir, fetched: map[string]resolution{}}
 }
@@ -202,6 +230,18 @@ func (r *Resolver) install(bun *bundle.Bundle, digest string) (*workflow.Task, e
 			return nil, err
 		}
 		r.mu.Lock()
+		skillGuard := r.skillGuard
+		r.mu.Unlock()
+		if skillGuard != nil {
+			var names []string
+			for _, s := range skills.LoadRoots(skills.Root{Dir: root}).List() {
+				names = append(names, s.Name)
+			}
+			if err := skillGuard(root, names); err != nil {
+				return nil, err
+			}
+		}
+		r.mu.Lock()
 		seen := false
 		for _, e := range r.roots {
 			if e == root {
@@ -287,21 +327,41 @@ func (r *Resolver) fetch(ctx context.Context, ref workflow.Ref) (commit, dir str
 		return "", "", func() {}, fmt.Errorf("git %s for %q from %s: %v: %s",
 			step, ref.Raw, ref.Remote, e, strings.TrimSpace(string(out)))
 	}
-	git := func(args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	r.mu.Lock()
+	guard := r.guard
+	r.mu.Unlock()
+	var gitEnv []string
+	if guard != nil {
+		env, gerr := guard(ctx, ref.Remote)
+		if gerr != nil {
+			return fail("fetch", nil, gerr)
+		}
+		gitEnv = env
 	}
-	if out, e := exec.CommandContext(ctx, "git", "init", "-q", dir).CombinedOutput(); e != nil {
+	git := func(args ...string) ([]byte, error) {
+		return gitx.CommandEnv(ctx, gitEnv, append([]string{"-C", dir}, args...)...).CombinedOutput()
+	}
+	if out, e := gitx.Command(ctx, "init", "-q", dir).CombinedOutput(); e != nil {
 		return fail("init", out, e)
 	}
-	if out, e := git("remote", "add", "origin", ref.Remote); e != nil {
+	// A ref (or a remote) is the workflow author's word: it may begin with a
+	// dash. Refused outright, and every use below is also placed after
+	// --end-of-options, so git can never read it as an option
+	// (--upload-pack=<program>). checkout is the exception: git before 2.44
+	// refuses --end-of-options there ("--detach does not take a path
+	// argument"), so the revision is closed with a trailing "--" instead.
+	if strings.HasPrefix(ref.Ref, "-") || strings.HasPrefix(ref.Remote, "-") {
+		return fail("ref", nil, errors.New("a reference or a repository that begins with a dash is not valid"))
+	}
+	if out, e := git("remote", "add", "--end-of-options", "origin", ref.Remote); e != nil {
 		return fail("remote add", out, e)
 	}
 	// One ref, depth 1 — the usual case, and the cheap one.
-	out, e := git("fetch", "--depth", "1", "--quiet", "origin", ref.Ref)
+	out, e := git("fetch", "--depth", "1", "--quiet", "--end-of-options", "origin", ref.Ref)
 	if e != nil {
 		// A server that refuses a bare SHA in a want, or a ref spelled as a
 		// remote branch, gets the ordinary fetch.
-		if out2, e2 := git("fetch", "--quiet", "--tags", "origin",
+		if out2, e2 := git("fetch", "--quiet", "--tags", "--end-of-options", "origin",
 			"+refs/heads/*:refs/remotes/origin/*"); e2 != nil {
 			return fail("fetch", append(out, out2...), e)
 		}
@@ -309,11 +369,11 @@ func (r *Resolver) fetch(ctx context.Context, ref workflow.Ref) (commit, dir str
 	checkout := "FETCH_HEAD"
 	if e != nil {
 		checkout = ref.Ref
-		if _, bad := git("rev-parse", "--verify", "--quiet", checkout+"^{commit}"); bad != nil {
+		if _, bad := git("rev-parse", "--verify", "--quiet", "--end-of-options", checkout+"^{commit}"); bad != nil {
 			checkout = "origin/" + ref.Ref
 		}
 	}
-	if out, e := git("checkout", "--quiet", "--detach", checkout); e != nil {
+	if out, e := git("checkout", "--quiet", "--detach", checkout, "--"); e != nil {
 		return fail("checkout "+checkout, out, e)
 	}
 	sha, e := git("rev-parse", "HEAD")

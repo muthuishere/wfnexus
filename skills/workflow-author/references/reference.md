@@ -88,8 +88,8 @@ genuinely needed. It costs turns; everything above costs almost nothing.
 
 ## `decide:` — the cheap pass before an expensive agent
 
-Same question types, but attached to an agent step and run FIRST, so a fraction
-of a cent can decide whether the agent runs at all. Answers are readable in the
+Same question types, but attached to an agent step and run FIRST, so one cheap
+classifier call can decide whether the agent runs at all. Answers are readable in the
 prompt as `{{ .Decide.<question> }}`.
 
 ```yaml
@@ -139,6 +139,25 @@ guardrails:
   - deny: write
     reason: "this step reports; it does not change the repository"
 ```
+
+On `bash`, a needle is judged against the **parsed command line**, not the raw
+text, and it matches on word boundaries:
+
+- `"git push"` is the command `git` with the subcommand `push`. It is caught
+  through options, env prefixes, wrappers, quoting and nested shells:
+  `git -C . push`, `FOO=1 git push`, `env git push`, `"git" push`,
+  `sh -c 'git push'`. A longer word does not match: `git pushing` passes.
+- `"arg:X"` matches `X` inside the **code** handed to an interpreter
+  (`python -c`, `node -e`, `perl -e`, `python -m module`, a heredoc fed to
+  one), not in the arguments of other commands: `arg:socket` stops
+  `python3 -c 'import socket'` and lets `grep socket .` pass. An `arg:` needle
+  that starts with `/` is a path (`arg:/dev/tcp`) and matches any word or
+  redirection.
+- A command that cannot be judged is refused: a command whose name is only
+  known at run time (`$cmd`, `$(...)`, `eval`) or text that does not parse.
+  The agent is told so and can rewrite the command plainly.
+
+List the command you mean to stop (`"npm publish"`), not a fragment of it.
 
 ## Teams
 

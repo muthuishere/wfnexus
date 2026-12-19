@@ -28,6 +28,21 @@ input_schema:
     channel: { type: string, default: whatsapp }
     wait_seconds: { type: string, default: "1800" }
 steps:
+  - id: plan
+    name: Validate the collection request before contacting anyone
+    run: |
+      cat > request.json <<WFX_REQUEST_EOF
+      {{ .Input }}
+      WFX_REQUEST_EOF
+      python3 - <<'PYTHON'
+      import json
+      r = json.load(open('request.json'))
+      targets, fields = json.loads(r['targets']), json.loads(r['fields'])
+      assert isinstance(targets, list) and 0 < len(targets) <= 50, 'targets must contain 1-50 recipients'
+      assert isinstance(fields, list) and 0 < len(fields) <= 50, 'fields must contain 1-50 names'
+      assert all(isinstance(f, str) for f in fields), 'field names must be strings'
+      print(json.dumps({'recipients': len(targets), 'fields': fields, 'channel': r.get('channel', 'whatsapp')}))
+      PYTHON
   - id: start
     uses: conversation.start_task@0
     with:
@@ -45,3 +60,29 @@ steps:
       poll_seconds: "30"
       service_url_env: WFX_CONVERSATION_URL
       api_key_env: WFX_CONVERSATION_KEY
+
+  - id: verify
+    name: Require a completed task and structured collected fields
+    run: |
+      cat > result.json <<WFX_RESULT_EOF
+      {{ .Steps.wait.status.stdout }}
+      WFX_RESULT_EOF
+      python3 - <<'PYTHON'
+      import json
+      r = json.load(open('result.json'))
+      assert r['status'] == 'done', 'conversation did not complete successfully'
+      assert isinstance(r.get('fields'), (dict, list)), 'collected fields must be structured'
+      assert not r.get('truncated'), 'collected results were truncated; retrieve the full result before reporting success'
+      print(json.dumps({'task_id': r['task_id'], 'status': r['status']}))
+      PYTHON
+
+  - id: report
+    name: Report collected answers alongside the requested fields
+    run: |
+      python3 - <<'PYTHON'
+      import json
+      r = json.load(open('result.json'))
+      request = json.load(open('request.json'))
+      print(json.dumps({'task_id': r['task_id'], 'status': r['status'],
+                        'requested_fields': json.loads(request['fields']), 'fields': r['fields']}))
+      PYTHON

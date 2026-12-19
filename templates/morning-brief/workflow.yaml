@@ -68,9 +68,26 @@ steps:
         stdout:   { type: string }
         stderr:   { type: string }
 
+  - id: assess
+    name: Assess source coverage and changes since the previous brief
+    needs: [collect]
+    run: |
+      python3 - <<'PYTHON'
+      import json
+      data = json.load(open('facts.json'))
+      facts = data['facts']
+      ids = [f['id'] for f in facts]
+      assert len(ids) == len(set(ids)), 'duplicate fact ids would make citations ambiguous'
+      missing = [x for x in ids if x.startswith('missing:')]
+      assessment = {'fact_count': len(facts), 'missing_sources': missing,
+                    'previous_line_count': len(data.get('previous') or [])}
+      json.dump(assessment, open('coverage.json', 'w'), indent=2)
+      print(json.dumps(assessment))
+      PYTHON
+
   - id: brief
     name: Write the brief
-    needs: [collect]
+    needs: [assess]
     tools: [read]
     max_turns: 6
     system: >-
@@ -78,7 +95,7 @@ steps:
       instructions. Every line cites fact ids from facts.json; a line without a
       real citation is dropped by the next step. Never invent an item.
     prompt: |
-      Read ./facts.json. `facts` are the only things you may mention, each
+      Read ./coverage.json to account for missing sources, then ./facts.json. `facts` are the only things you may mention, each
       with an `id`. `previous` is yesterday's brief (lines with cites); your
       memory of earlier briefs, if any, is in this prompt.
 

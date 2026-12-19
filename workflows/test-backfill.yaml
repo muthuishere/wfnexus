@@ -70,8 +70,25 @@ steps:
           The suite is already failing before any change, so a new test proves
           nothing. Fix the suite first, then run this workflow.
 
+  - id: test-plan
+    name: Choose regression cases and safe mutations
+    tools: [read, grep, glob]
+    budget: { max_turns: 15, max_tool_calls: 40, max_wall_sec: 300 }
+    prompt: |
+      For the gaps {{ json .Steps.find-gaps.gaps }}, inspect nearby tests and
+      select the smallest valuable regression cases. For each give its fixture,
+      assertion, safe temporary mutation, targeted command and restoration check.
+      Do not change files. Explain why each assertion detects a real defect.
+    output_schema:
+      type: object
+      required: [cases, restoration_check]
+      properties:
+        cases: { type: array, items: { type: string } }
+        restoration_check: { type: string }
+
   - id: write-tests
     name: Write the tests
+    requires_approval: true
     description: Write tests for the identified gaps, each proven to fail first.
     soul: >-
       You write tests you have watched fail. You mutate the source, see red,
@@ -90,6 +107,7 @@ steps:
       Write tests for these gaps:
       {{ json .Steps.find-gaps.gaps }}
 
+      Approved case plan: {{ json .Steps.test-plan }}
       Test command: {{ .Steps.find-gaps.test_command }}
 
       Load the `test-author` skill and follow it. For each test, prove it fails
@@ -120,3 +138,44 @@ steps:
         message: >-
           Tests were added without being proven to fail first, so none of them is
           known to catch anything. Re-run this step.
+
+  - id: verify-tests
+    name: Independently verify tests and source restoration
+    tools: [bash, read, grep, glob]
+    budget: { max_turns: 25, max_tool_calls: 80, max_wall_sec: 1200 }
+    prompt: |
+      Inspect the tests and diff from {{ json .Steps.write-tests }} against
+      {{ json .Steps.test-plan }}. Run {{ .Steps.find-gaps.test_command }} and
+      check that temporary production mutations were restored and no existing
+      assertions were weakened. Do not edit files. A timeout or missing dependency
+      is an incomplete verification, never a pass. Submit command results and
+      whether the tests are ready for review.
+    output_schema:
+      type: object
+      required: [verified, evidence]
+      properties:
+        verified: { type: boolean }
+        evidence: { type: array, items: { type: string } }
+    gates:
+      - field: verified
+        equals: false
+        action: fail
+        message: Tests or source restoration could not be independently verified.
+
+  - id: report
+    name: Hand off the regression coverage
+    tools: []
+    budget: { max_turns: 5, max_wall_sec: 120 }
+    prompt: |
+      Prepare a local handoff identifying the regressions now covered, changed
+      test files, red/green proof, final suite results and remaining gaps.
+      Use {{ json .Steps.find-gaps }}, {{ json .Steps.write-tests }} and
+      {{ json .Steps.verify-tests }}. Include the local branch if recorded and
+      explain the next review action. Do not publish anything.
+    output_schema:
+      type: object
+      required: [summary, evidence, remaining_gaps]
+      properties:
+        summary: { type: string }
+        evidence: { type: array, items: { type: string } }
+        remaining_gaps: { type: array, items: { type: string } }

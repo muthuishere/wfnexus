@@ -2,11 +2,12 @@
 # what it establishes; the planner works out the order and RE-derives it after
 # every step. Use this when the route depends on what is found — and do not
 # also write `needs:`, which would be a second, conflicting order.
+# Read-only dependency analysis; no write/act step needs approval.
 name: example-goal-planned
 description: Establish whether a dependency bump is safe, by whatever route the facts allow.
 on: { workflow_dispatch: {} }
 
-goal: verdict
+goal: reported
 
 input_schema:
   type: object
@@ -73,3 +74,17 @@ steps:
           type: score
           instructions: "How risky is this upgrade for this repository?"
           levels: ["drop-in", "needs a read", "needs work", "do not"]
+
+  - id: report
+    consumes: [verdict]
+    produces: [reported]
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Turn the risk verdict {{ .Steps.decide }} and usage evidence {{ .Steps.usage.sites }} into an upgrade recommendation with specific tests and unresolved risks.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }

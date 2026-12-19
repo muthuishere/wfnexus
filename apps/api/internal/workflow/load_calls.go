@@ -57,11 +57,23 @@ func (g *loadGroup) drop(d *Definition, err error) {
 // A file that cannot be read or parsed is returned in broken rather than
 // failing the directory; only an unreadable directory is an error.
 func parseDir(dir string) (out []*Definition, broken []Broken, err error) {
+	return parseDirLinks(dir, followLinks)
+}
+
+// parseDirLinks is parseDir under a symlink rule (links.go): an entry the rule
+// refuses is returned in broken, with the reason, and the rest still loads.
+func parseDirLinks(dir string, rule linkRule) (out []*Definition, broken []Broken, err error) {
+	if archivedPath(dir) {
+		return nil, nil, nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, e := range entries {
+		if e.Name() == "archive" {
+			continue
+		}
 		// A workflow is either a file or a DIRECTORY holding workflow.yaml plus
 		// the files that travel with it (files.go).
 		var (
@@ -71,9 +83,15 @@ func parseDir(dir string) (out []*Definition, broken []Broken, err error) {
 			err   error
 		)
 		// A symlinked workflow directory (a checkout linked into the
-		// workflows dir) is followed to where it really lives.
+		// workflows dir) is followed to where it really lives — in the
+		// operator's own directory, and in any source only so far as the
+		// link stays inside it.
 		wfDir, isDir := filepath.Join(dir, e.Name()), e.IsDir()
 		if e.Type()&os.ModeSymlink != 0 {
+			if lerr := rule.check(wfDir); lerr != nil {
+				broken = append(broken, Broken{Path: wfDir, Reason: lerr.Error()})
+				continue
+			}
 			if real, rerr := filepath.EvalSymlinks(wfDir); rerr == nil {
 				if st, serr := os.Stat(real); serr == nil && st.IsDir() {
 					wfDir, isDir = real, true
@@ -81,7 +99,7 @@ func parseDir(dir string) (out []*Definition, broken []Broken, err error) {
 			}
 		}
 		if isDir {
-			raw, p, files, err = loadWorkflowDir(wfDir)
+			raw, p, files, err = loadWorkflowDir(wfDir, rule)
 			if err != nil {
 				broken = append(broken, Broken{Path: filepath.Join(dir, e.Name()), Reason: err.Error()})
 				continue
@@ -95,6 +113,10 @@ func parseDir(dir string) (out []*Definition, broken []Broken, err error) {
 				continue
 			}
 			p = filepath.Join(dir, e.Name())
+			if err = rule.check(p); err != nil {
+				broken = append(broken, Broken{Path: p, Reason: err.Error()})
+				continue
+			}
 			raw, err = os.ReadFile(p)
 			if err != nil {
 				broken = append(broken, Broken{Path: p, Reason: err.Error()})

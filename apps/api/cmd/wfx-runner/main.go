@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/muthuishere/wfnexus/apps/api/internal/builtins"
+	"github.com/muthuishere/wfnexus/apps/api/internal/gitx"
 	"io"
 	"net/http"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +38,7 @@ import (
 
 	"github.com/muthuishere/wfnexus/apps/api/internal/buildinfo"
 	"github.com/muthuishere/wfnexus/apps/api/internal/engine"
+	"github.com/muthuishere/wfnexus/apps/api/internal/runnerhome"
 	"github.com/muthuishere/wfnexus/apps/api/internal/shell"
 	"github.com/muthuishere/wfnexus/apps/api/internal/supervisor"
 	"github.com/muthuishere/wfnexus/apps/api/internal/workflow"
@@ -132,18 +135,9 @@ type Config struct {
 	WorkDir  string   `json:"workDir"`
 }
 
-func configDir() string {
-	if v := os.Getenv("WFX_RUNNER_HOME"); v != "" {
-		return v
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".wfx-runner"
-	}
-	return filepath.Join(home, ".wfx-runner")
-}
+func configDir() string { return runnerhome.Dir() }
 
-func configPath() string { return filepath.Join(configDir(), "config.json") }
+func configPath() string { return runnerhome.ConfigPath() }
 
 func loadConfig() (*Config, error) {
 	b, err := os.ReadFile(configPath())
@@ -269,6 +263,22 @@ func cmdLeave(_ []string) error {
 
 // ---- the loop ----
 
+// writePidFile records this loop's pid for `wfx worker stop` and returns the
+// function that removes it, but only while the file still names this process.
+// A failure to write it is not fatal: the stop command then falls back to the
+// launchd label and the server-side removal.
+func writePidFile() func() {
+	path, pid := runnerhome.PidPath(), strconv.Itoa(os.Getpid())
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil || os.WriteFile(path, []byte(pid+"\n"), 0o600) != nil {
+		return func() {}
+	}
+	return func() {
+		if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == pid {
+			_ = os.Remove(path)
+		}
+	}
+}
+
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	once := fs.Bool("once", false, "take at most one job, then exit")
@@ -280,6 +290,9 @@ func cmdRun(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if !*once {
+		defer writePidFile()()
+	}
 
 	fmt.Printf("%s serving %s — waiting for work from %s\n", cfg.Name, strings.Join(cfg.Labels, ", "), cfg.URL)
 	// Built-in tools (aos, ctx-optimize, jevx, tmvp, gh) before the first job, then kept
@@ -656,7 +669,7 @@ func workspace(ctx context.Context, cfg *Config, p payload) (string, error) {
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
-	c := exec.CommandContext(ctx, "git", args...)
+	c := gitx.Command(ctx, args...)
 	c.Dir = dir
 	out, err := c.CombinedOutput()
 	return strings.TrimSpace(string(out)), err

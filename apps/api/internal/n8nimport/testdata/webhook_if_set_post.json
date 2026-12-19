@@ -1,0 +1,24 @@
+{
+  "name": "Order intake",
+  "nodes": [
+    {"name": "Webhook", "type": "n8n-nodes-base.webhook", "typeVersion": 2, "parameters": {"httpMethod": "POST", "path": "orders", "responseMode": "onReceived"}},
+    {"name": "Load order", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+     "parameters": {"url": "=https://shop.example.com/api/orders/{{ $json.body.orderId }}"}},
+    {"name": "Is large order?", "type": "n8n-nodes-base.if", "typeVersion": 2,
+     "parameters": {"conditions": {"combinator": "and", "conditions": [{"leftValue": "={{ $json.total }}", "rightValue": 1000, "operator": {"type": "number", "operation": "gt"}}]}}},
+    {"name": "Shape payload", "type": "n8n-nodes-base.set", "typeVersion": 3.4,
+     "parameters": {"assignments": {"assignments": [{"name": "priority", "value": "high", "type": "string"}]}}},
+    {"name": "Notify CRM", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+     "parameters": {"method": "POST", "url": "https://crm.example.com/api/deals", "sendBody": true, "specifyBody": "json",
+       "jsonBody": "={\"order\": \"{{ $json.id }}\", \"priority\": \"high\", \"note\": \"it's $5 \\\"big\\\"\", \"owner\": \"{{ $node[\"Webhook\"].json.body.owner }}\"}",
+       "sendHeaders": true, "headerParameters": {"parameters": [{"name": "X-Api-Key", "value": "crm-key-DO-NOT-LEAK"}]}}},
+    {"name": "Log small order", "type": "n8n-nodes-base.executeCommand", "typeVersion": 1,
+     "parameters": {"command": "echo \"small order\" >> orders.log"}}
+  ],
+  "connections": {
+    "Webhook": {"main": [[{"node": "Load order", "type": "main", "index": 0}]]},
+    "Load order": {"main": [[{"node": "Is large order?", "type": "main", "index": 0}]]},
+    "Is large order?": {"main": [[{"node": "Shape payload", "type": "main", "index": 0}], [{"node": "Log small order", "type": "main", "index": 0}]]},
+    "Shape payload": {"main": [[{"node": "Notify CRM", "type": "main", "index": 0}]]}
+  }
+}

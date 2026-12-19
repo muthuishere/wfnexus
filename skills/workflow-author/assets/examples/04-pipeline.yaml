@@ -35,6 +35,7 @@ steps:
         message: "Need more: {{ join .Output.missing \" | \" }}"
 
   - id: reproduce
+    requires_approval: true
     soul: "You trust only a red test. A reproduction that fails for an unrelated reason is not one."
     tools: [bash, read, write, edit, grep, glob]
     budget: { max_turns: 40, max_wall_sec: 900 }
@@ -58,6 +59,7 @@ steps:
         message: "Could not reproduce; there is nothing to fix yet."
 
   - id: fix
+    requires_approval: true
     soul: "You write the smallest change that makes the red test green. You do not refactor on the way past."
     tools: [bash, read, write, edit, grep, glob]
     budget: { max_turns: 60, max_wall_sec: 1800 }

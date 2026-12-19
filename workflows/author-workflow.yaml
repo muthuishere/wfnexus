@@ -27,6 +27,40 @@ input_schema:
       default: true
 
 steps:
+  - id: requirements
+    name: Turn the goal into an acceptance contract
+    skills: [workflow-author]
+    budget: { max_turns: 4, max_wall_sec: 120 }
+    prompt: |
+      Goal: {{ .Input.goal }}
+      Extract inputs, expected artifacts, success checks, forbidden effects and
+      approval boundaries. Record unresolved assumptions without inventing them.
+      This step defines acceptance; it does not draft the workflow.
+    output_schema:
+      type: object
+      required: [acceptance, boundaries, assumptions]
+      properties:
+        acceptance: { type: array, items: { type: string } }
+        boundaries: { type: array, items: { type: string } }
+        assumptions: { type: array, items: { type: string } }
+
+  - id: catalog
+    name: Resolve the available workflow capabilities
+    skills: [workflow-author]
+    tools: [wf_catalog]
+    budget: { max_turns: 8, max_wall_sec: 180 }
+    prompt: |
+      Acceptance contract: {{ .Steps.requirements }}
+      Call wf_catalog for kind shape and for the tools, skills, providers and
+      classifiers needed by this goal. Submit only names actually returned,
+      their intended roles and missing capabilities. Do not invent names.
+    output_schema:
+      type: object
+      required: [capabilities, missing]
+      properties:
+        capabilities: { type: array, items: { type: string } }
+        missing: { type: array, items: { type: string } }
+
   - id: author
     name: Draft and check a workflow
     description: Produce a workflow definition that is valid and would actually run here.
@@ -60,6 +94,9 @@ steps:
       {{ if .Input.cheap }}Prefer cheap steps: a `run:` step for anything a
       shell command can decide, a `judge` step for a verdict, a full agent only
       where judgement over a repository is genuinely needed.{{ end }}
+
+      Acceptance: {{ .Steps.requirements }}
+      Resolved capabilities: {{ .Steps.catalog }}
 
       Follow the workflow-author skill. Submit only a definition whose final
       dry run was clean.
@@ -98,3 +135,54 @@ steps:
           The agent says its draft still has problems. Read the explanation,
           then either say what to change, or approve and let `wfx apply
           --from-run` make the final decision.
+
+  - id: verify
+    name: Independently validate the submitted definition
+    skills: [workflow-author]
+    tools: [wf_validate, wf_dryrun]
+    budget: { max_turns: 8, max_wall_sec: 240 }
+    prompt: |
+      Acceptance: {{ .Steps.requirements }}
+      Draft: {{ .Steps.author.definition }}
+      Call wf_validate and wf_dryrun on this exact definition. Compare its steps,
+      output contracts and approval gates to acceptance. Report actual tool
+      results, missing requirements and cost ceiling. Do not install or run it.
+    output_schema:
+      type: object
+      required: [valid, dry_run_clean, issues, cost_note]
+      properties:
+        valid: { type: boolean }
+        dry_run_clean: { type: boolean }
+        issues: { type: array, items: { type: string } }
+        cost_note: { type: string }
+    gates:
+      - field: valid
+        equals: false
+        action: needs_input
+        message: The independent validator found issues; inspect the verification output before installing.
+      - field: dry_run_clean
+        equals: false
+        action: needs_input
+        message: The independent dry run failed; the draft is not ready to install.
+
+  - id: report
+    name: Hand over the checked workflow and its assumptions
+    skills: [workflow-author]
+    budget: { max_turns: 3, max_wall_sec: 120 }
+    prompt: |
+      Draft: {{ .Steps.author }}
+      Verification: {{ .Steps.verify }}
+      Acceptance and assumptions: {{ .Steps.requirements }}
+      Return the exact checked definition, explain its approval boundaries,
+      report the verified dry-run status and cost, and list remaining assumptions.
+      Do not install, publish, execute or silently change the checked definition.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [definition, explanation, dry_run_clean]
+      properties:
+        definition: { type: object }
+        explanation: { type: string }
+        dry_run_clean: { type: boolean }
+        cost_note: { type: string }
+        open_questions: { type: array, items: { type: string } }

@@ -10,30 +10,62 @@ input_schema:
   required: [repo_path]
   properties:
     repo_path:    { type: string, title: "Local repo path" }
-    test_command: { type: string, title: "Test command", default: "go test ./... 2>&1 | tail -40" }
+    test_command: { type: string, title: "Test command", default: "go test ./..." }
     isolate:      { type: boolean, title: "Isolate in a git worktree", default: true }
 
 jobs:
+  context:
+    name: Capture the local checkout and test entry point
+    steps:
+      - id: inspect
+        output_schema:
+          type: object
+          properties:
+            ok: { type: boolean }
+            exitCode: { type: integer }
+            stdout: { type: string }
+            stderr: { type: string }
+        run: |
+          git rev-parse --show-toplevel
+          git status --short
+          git rev-parse HEAD
+          command -v sh
+
   # ---- a command node: no model, no cost -----------------------------------
   suite:
     name: Run the suite
+    needs: [context]
     description: Deterministic. Its exit code is a fact the rest of the workflow reads.
     timeout_sec: 900
     steps:
       - id: test
         # The command is an input: written to a file as data, then run as a
         # script on purpose.
+        output_schema:
+          type: object
+          properties:
+            ok: { type: boolean }
+            exitCode: { type: integer }
+            stdout: { type: string }
+            stderr: { type: string }
         run: |
-          f=$(mktemp) && printf '%s\n' "{{ .Input.test_command }}" > "$f" && sh "$f"
+          f=$(mktemp) || exit 1
+          trap 'rm -f "$f"' EXIT
+          printf '%s\n' "{{ .Input.test_command }}" > "$f" && sh "$f"
         # A red suite is the ANSWER the judge routes on, not a failed run.
         continue-on-error: true
 
-  # ---- a judge node: a decision, for a fraction of a cent ------------------
+  # ---- a judge node: a decision, for one cheap call -------------------------
   route:
     name: Decide whether this is worth an agent
     needs: [suite]
     steps:
       - id: verdict
+        output_schema:
+          type: object
+          properties:
+            severity: { type: number }
+            worth_an_agent: {}
         judge:
           state: |
             The test command exited with code {{ .Steps.suite.test.exitCode }}.
@@ -100,3 +132,49 @@ jobs:
             locations:  { type: array, items: { type: string } }
             confidence: { type: string, enum: [high, medium, low] }
             fix_sketch: { type: string }
+
+  verify:
+    name: Check the diagnosis against the failure evidence
+    needs: [diagnose]
+    steps:
+      - id: check
+        tools: [read, grep, glob]
+        budget: { max_turns: 8, max_tool_calls: 24, max_wall_sec: 240 }
+        prompt: |
+          Checkout: {{ .Steps.context.inspect.stdout }}
+          Suite: {{ .Steps.suite.test }}
+          Judge: {{ .Steps.route.verdict }}
+          Diagnosis (empty if skipped): {{ .Steps.diagnose.investigate }}
+          Check cited files and test assertions against the observed output.
+          Distinguish code failures, infrastructure failures, green runs and
+          insufficient evidence. Report contradictions and corrected next action.
+          Do not edit files, rerun arbitrary commands or contact remote systems.
+        output_schema:
+          type: object
+          required: [supported, evidence, next_action]
+          properties:
+            supported: { type: boolean }
+            evidence: { type: array, items: { type: string } }
+            next_action: { type: string }
+
+  report:
+    name: Produce the CI handoff
+    needs: [verify]
+    steps:
+      - id: summary
+        budget: { max_turns: 3, max_wall_sec: 120 }
+        prompt: |
+          Suite result: {{ .Steps.suite.test }}
+          Classification: {{ .Steps.route.verdict }}
+          Verified findings: {{ .Steps.verify.check }}
+          Submit the observed exit status, cited diagnosis or why it was skipped,
+          concrete next action and limitations. Never claim a green suite from
+          absent output or treat a speculative diagnosis as confirmed.
+        output_schema:
+          type: object
+          required: [summary, exit_code, next_action, limitations]
+          properties:
+            summary: { type: string }
+            exit_code: { type: integer }
+            next_action: { type: string }
+            limitations: { type: array, items: { type: string } }

@@ -1,14 +1,19 @@
 name: shell-check
 description: >-
-  A deterministic `run` step on each shell this machine has, to prove the
-  interpreter is resolved rather than assumed. No model is called.
+  Check the default and explicitly named POSIX shells, their command resolution,
+  arithmetic and pipeline behavior. No model is called.
 input_schema: { type: object }
 steps:
   - id: default-shell
     name: The machine's default shell
     run: |
-      echo "shell=$0"
-      echo "posix=yes"
+      set -eu
+      command -v sh
+      printf '%s\n' shell-check | (
+        IFS= read -r input
+        test "$input" = shell-check
+      )
+      printf 'shell=%s\n' "$0"
     output_schema:
       type: object
       properties:
@@ -20,7 +25,12 @@ steps:
     name: Explicitly sh
     shell: sh
     needs: [default-shell]
-    run: echo "named sh ran"
+    run: |
+      set -eu
+      test "$((6 * 7))" -eq 42
+      value=$(printf '%s\n' compatible)
+      test "$value" = compatible
+      printf 'named sh arithmetic and substitution passed\n'
     output_schema:
       type: object
       properties:
@@ -28,3 +38,45 @@ steps:
         exitCode: { type: integer }
         stdout:   { type: string }
         stderr:   { type: string }
+
+  - id: command-resolution
+    name: Inspect required command resolution
+    needs: [named-sh]
+    run: |
+      set -eu
+      command -v sh
+      command -v sort
+      command -v wc
+      command -v tr
+
+  - id: verify-pipeline
+    name: Verify POSIX pipelines and exit status
+    shell: sh
+    needs: [command-resolution]
+    run: |
+      set -eu
+      sorted=$(printf '%s\n' beta alpha | sort)
+      expected=$(printf '%s\n' alpha beta)
+      test "$sorted" = "$expected" || exit 1
+      count=$(printf '%s\n' alpha beta | wc -l | tr -d ' ')
+      test "$count" -eq 2 || exit 1
+      if sh -c 'exit 7'; then exit 1; else test "$?" -eq 7; fi
+
+  - id: report
+    name: Check all probe results and report portability
+    needs: [verify-pipeline]
+    run: |
+      set -eu
+      awk -v default="{{ .Steps.default-shell.ok }}" \
+          -v named="{{ .Steps.named-sh.ok }}" \
+          -v resolution="{{ .Steps.command-resolution.ok }}" \
+          -v pipeline="{{ .Steps.verify-pipeline.ok }}" \
+          'BEGIN {
+            if (default != "true" || named != "true" || resolution != "true" || pipeline != "true") exit 1
+            printf "{\"portable\":true,\"probes\":{\"default_shell\":%s,\"named_sh\":%s,\"command_resolution\":%s,\"pipeline\":%s}}\n", default, named, resolution, pipeline
+          }'
+    gates:
+      - field: ok
+        equals: false
+        action: fail
+        message: At least one shell portability probe failed; inspect its exit code and stderr.

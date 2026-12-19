@@ -26,6 +26,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/muthuishere/wfnexus/apps/api/internal/gitx"
 )
 
 // Author is who a proposal commit says wrote it. The person who asked is
@@ -58,6 +60,12 @@ var Run = func(ctx context.Context, dir string, name string, args ...string) (st
 	cmd.Dir = dir
 	// A proposal is never interactive: no credential prompt, no editor.
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true", "GH_PROMPT_DISABLED=1")
+	if name == "git" {
+		// The proposal flow PUSHES, so it keeps the operator's global git config
+		// (credential helper): the one place gitx.Env is not applied whole. The
+		// -c set is applied by git() below; this is the rest of the environment.
+		cmd.Env = gitx.PushEnv(cmd.Env)
+	}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
@@ -69,7 +77,12 @@ var Run = func(ctx context.Context, dir string, name string, args ...string) (st
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
-	return Run(ctx, dir, "git", args...)
+	// a repository whose own config names a filter, a diff driver or another
+	// program is not touched at all (gitx.CheckRepo)
+	if err := gitx.CheckRepo(dir); err != nil {
+		return "", fmt.Errorf("%s: %w", dir, err)
+	}
+	return Run(ctx, dir, "git", gitx.Args(args...)...)
 }
 
 // Repo is where a project's workflows sit inside a git repository.

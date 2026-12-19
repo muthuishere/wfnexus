@@ -240,6 +240,7 @@ func New(eng *engine.Engine, st *store.Store, bl blob.Store, addr, uiDir string,
 		r.Post("/templates/{name}/copy", s.copyTemplate)
 		r.Post("/workflows/{name}/copy", s.copyWorkflow)
 		r.Post("/workflows/validate", s.validateWorkflow)
+		r.Post("/workflows/import/n8n", s.importN8N)
 		r.Get("/mcp", s.listMcp)
 		r.Get("/providers", s.listProviders)
 		r.Get("/providers/{name}/models", s.providerModels)

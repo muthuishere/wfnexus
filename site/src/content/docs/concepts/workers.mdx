@@ -33,6 +33,12 @@ steps:
 
 The server side is the `/api/workers` endpoints: join, claim, heartbeat and job events.
 
+## Stop a worker
+
+Run `wfx worker stop` on the worker machine. It stops the runner by the pid the runner wrote
+for itself and removes the worker from the pool. See
+[Author, check and ship a workflow](/wfnexus/authoring/#stop-a-worker).
+
 ## Tools and config on a worker
 
 Each worker restores its own tools, config files and env defaults from a bucket through carry, so
