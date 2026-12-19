@@ -21,7 +21,7 @@ import (
 
 // Corpus is one eval file: a workflow and the cases to run it on.
 //
-//	workflow: mock-demo
+//	workflow: my-workflow
 //	cases:
 //	  - name: reports-a-finding
 //	    input: {title: "x"}

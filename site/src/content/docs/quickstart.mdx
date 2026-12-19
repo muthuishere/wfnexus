@@ -91,13 +91,11 @@ still completes.
      ✓ recorded       static
    ```
 
-4. **Do a first run with no model and no key.** `workflows/mock-demo.yaml` runs on the built-in
-   `mock` provider and stops for a human before its `act` step, so you can try the approval path
-   for free:
+4. **Do a first run with no model and no key.** `workflows/shell-check.yaml` checks
+   shell resolution, arithmetic, pipelines and exit statuses using local commands:
 
    ```bash
-   wfx run mock-demo -f       # follows the log; pauses before `act`
-   wfx approve <run-id>       # or: wfx reject <run-id> -m "why"
+   wfx run shell-check -f     # follows five deterministic portability checks
    wfx show <run-id>          # the run, step by step
    ```
 

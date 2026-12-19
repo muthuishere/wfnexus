@@ -37,7 +37,7 @@
     "install.sh", "install.cmd", "registries.json", "docs/ROADMAP.md", "Taskfile.yml",
     "apps/api/cmd/wfx", "apps/api/cmd/wfx-runner", "apps/ui/src/App.tsx",
     "apps/api/internal/engine/redact.go", "apps/api/internal/engine/state.go", "apps/api/internal/workflow/categories.go",
-    "workflows/mock-demo.yaml", "workflows/bug-fix.yaml"
+    "workflows/shell-check.yaml", "workflows/bug-fix.yaml"
   ],
   "commits": ["e4ddf7d", "b8cb19e", "2168123"],
   "extraCommands": [

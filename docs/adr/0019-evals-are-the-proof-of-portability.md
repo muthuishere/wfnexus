@@ -156,7 +156,7 @@ the other is the mistake to avoid.
   cell exits non-zero. In-process like `wfx judge`, not via the server: the
   runs are samples, and the row must come from the evaluator's own machine.
 - The `mock` provider now reports a known `$0.00` rather than an unknown price.
-- Example: `examples/evals/mock-demo.eval.yaml`; docs: `internal/eval/README.md`.
+- Docs: `internal/eval/README.md`.
 
 **Still open:**
 
