@@ -177,7 +177,7 @@ typed questions (`noul` 0..1 · `choice` over described options · `score` on an
 ordered rubric) and returns calibrated numbers with nothing to parse.
 
 A step's `decide:` block runs **before** its agent, so a workflow can route or
-halt for a fraction of a cent instead of a full agent run — "is this report
+halt with one cheap call instead of a full agent run — "is this report
 actionable", "which component owns this", "how risky is this diff".
 
 Four rules we inherit and must not forget:
