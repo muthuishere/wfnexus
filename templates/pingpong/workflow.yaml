@@ -3,7 +3,7 @@
 #   WhatsApp message → apl.whatsapp watch → hook → THIS run → whatsapp-sender → WhatsApp,
 #   and the next message in the same chat remembers this one.
 #
-# Three steps, no model: read the conversation's memory and count the pongs,
+# Five steps, no model: read the conversation's memory and count the pongs,
 # reply through whatsapp-sender (wait: true, so this run knows whether it went
 # out), save what was said as the run's outcome — which is exactly what the next
 # run of this conversation reads back as memory (memory is per conversation by
@@ -57,7 +57,24 @@ input_schema:
       title: "Handling options (name, instructions, responsePolicy)"
 
 steps:
+  - id: validate
+    name: Validate routing and response policy before preparing a reply
+    run: |
+      cat > input.json <<WFX_INPUT_EOF
+      {{ .Input }}
+      WFX_INPUT_EOF
+      python3 - <<'PYTHON'
+      import json
+      i = json.load(open('input.json'))
+      m = i.get('message') or ((i.get('messages') or [{}])[-1])
+      assert isinstance(m, dict) and m.get('chat'), 'a chat is required to route the reply'
+      policy = (i.get('watch') or {}).get('responsePolicy') or 'draft'
+      assert policy in ('draft', 'approval', 'auto', 'none'), 'unknown response policy'
+      print(json.dumps({'chat': m['chat'], 'responsePolicy': policy}))
+      PYTHON
+
   - id: reply
+    needs: [validate]
     name: Count the pongs in this chat's state
     description: The reply is "pong #N"; N is one more than the highest pong this conversation remembers. Exit 3 = not a text, nothing to answer.
     continue-on-error: true
@@ -99,10 +116,29 @@ steps:
         responsePolicy: "{{ with .Input.watch }}{{ or .responsePolicy \"draft\" }}{{ else }}draft{{ end }}"
         key: "pingpong-{{ .Input.message.chat }}-{{ .Input.message.id }}"
 
+  - id: verify
+    name: Verify the sender result before recording success
+    needs: [send]
+    when:
+      - path: reply.exitCode
+        equals: 0
+    run: |
+      cat > sent.json <<WFX_SENT_EOF
+      {{ .Steps.send.output.stdout }}
+      WFX_SENT_EOF
+      python3 - <<'PYTHON'
+      import json
+      r = json.load(open('sent.json'))
+      assert r.get('status') in ('sent', 'drafted', 'skipped', 'already'), 'sender did not confirm a safe result'
+      if r['status'] == 'sent':
+          assert r.get('id'), 'sent reply has no confirmation id'
+      print(json.dumps({'status': r['status'], 'id': r.get('id', '')}))
+      PYTHON
+
   - id: save
     name: Save what was said
     description: Writes "pong #N — answered <who>, sent <id>" as the run's outcome; the reply step's workflow state carries the count to the next run.
-    needs: [send]
+    needs: [verify]
     when:
       - path: reply.exitCode
         equals: 0

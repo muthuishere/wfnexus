@@ -17,7 +17,7 @@
 #   system of record  the channel's receive health, channel_messages, the monitor services, the WhatsApp store
 #   typed output   report.json {healthy, channel, lastReceive, lastEvent, storeLatest, lagSec, findings[]}
 #   verification   lag is measured against the transport's store, not inferred from silence
-#   human gate     none — it only alerts; the owner decides
+#   human gate     a person approves the alert before it contacts the owner
 #   no silent failure  a broken check fails the run (exit 2), never reports healthy; a failed alert fails the run
 #   success number    minutes deaf before the alert (lagSec at alert time), and alerts per week
 name: whatsapp-monitor
@@ -82,9 +82,23 @@ steps:
         stdout:   { type: string, description: "a one-line summary, or the alert text" }
         stderr:   { type: string }
 
+  - id: verify
+    name: Validate the health report before alerting
+    needs: [check]
+    run: |
+      python3 - <<'PYTHON'
+      import json
+      r = json.load(open('report.json'))
+      assert isinstance(r['healthy'], bool) and isinstance(r['findings'], list), 'invalid health report'
+      assert r['healthy'] == (len(r['findings']) == 0), 'health contradicts findings'
+      for f in r['findings']:
+          assert all(f.get(k) for k in ('kind', 'severity', 'subject', 'detail')), 'incomplete finding'
+      print(json.dumps({'healthy': r['healthy'], 'findings': len(r['findings']), 'lag_measured': r['lagSec'] is not None}))
+      PYTHON
+
   - id: alertkey
     name: Dedup key for the alert
-    needs: [check]
+    needs: [verify]
     when:
       - path: check.exitCode
         equals: 3
@@ -98,10 +112,27 @@ steps:
         stdout:   { type: string }
         stderr:   { type: string }
 
+  - id: approve-alert
+    name: Approve the measured findings before alerting the owner
+    needs: [alertkey]
+    requires_approval: true
+    when:
+      - path: check.exitCode
+        equals: 3
+      - path: input.dry_run
+        equals: false
+    run: |
+      python3 - <<'PYTHON'
+      import json
+      r = json.load(open('report.json'))
+      assert not r['healthy'] and r['findings'], 'no findings to approve'
+      print(json.dumps({'channel': r['channel'], 'findings': r['findings']}))
+      PYTHON
+
   - id: alert
     name: Alert the owner through whatsapp-sender
     description: Once per ALERT_EVERY_H for the same findings; a failed alert fails this run.
-    needs: [alertkey]
+    needs: [approve-alert]
     when:
       - path: check.exitCode
         equals: 3
@@ -115,3 +146,23 @@ steps:
         text: "{{ .Steps.check.stdout }}"
         responsePolicy: auto
         key: "{{ .Steps.alertkey.stdout }}"
+
+  - id: report
+    name: Record the health evidence and alert disposition
+    needs: [check, alert]
+    run: |
+      cat > delivery.json <<WFX_DELIVERY_EOF
+      {{ .Steps.alert }}
+      WFX_DELIVERY_EOF
+      cat > request.json <<WFX_REQUEST_EOF
+      {{ .Input }}
+      WFX_REQUEST_EOF
+      python3 - <<'PYTHON'
+      import json
+      health = json.load(open('report.json'))
+      request = json.load(open('request.json'))
+      delivery = json.loads(open('delivery.json').read().strip() or '{}')
+      print(json.dumps({'healthy': health['healthy'], 'channel': health['channel'],
+                        'findings': health['findings'], 'dry_run': request.get('dry_run', False),
+                        'alert': delivery}))
+      PYTHON

@@ -1,7 +1,7 @@
 name: code-review
 description: >-
   Review a branch or diff adversarially and produce findings a human can act on.
-  Read-only by construction: no step is granted a tool that can change the code.
+  Produces a local review handoff; never edits code or publishes findings.
 
 input_schema:
   type: object
@@ -51,6 +51,24 @@ steps:
               risk: { type: string, enum: [high, medium, low] }
         has_tests: { type: boolean, description: "does the change add or update tests" }
 
+  - id: review-plan
+    name: Select the review checks
+    tools: [read, grep, glob]
+    budget: { max_turns: 15, max_tool_calls: 40, max_wall_sec: 240 }
+    prompt: |
+      Using {{ json .Steps.survey.areas }} and the changed files
+      {{ json .Steps.survey.files_changed }}, inspect the repository's test and
+      contributor instructions. Select concrete checks for the risky boundaries,
+      including one adversarial case per high-risk area. Do not modify files.
+      Submit the executable test commands, boundary cases and known limitations.
+    output_schema:
+      type: object
+      required: [commands, boundary_cases, limitations]
+      properties:
+        commands: { type: array, items: { type: string } }
+        boundary_cases: { type: array, items: { type: string } }
+        limitations: { type: array, items: { type: string } }
+
   - id: review
     name: Review
     description: Adversarial review against the surveyed change.
@@ -83,7 +101,10 @@ steps:
       The requester asked you to pay particular attention to:
       {{ .Input.focus }}{{ end }}
 
-      Load the `change-reviewer` skill and follow it. Run the suite yourself.
+      Review plan: {{ json .Steps.review-plan }}
+      Load the `change-reviewer` skill and follow it. Run the selected checks and
+      suite yourself without editing files. Record command outcomes and explicitly
+      mark unavailable checks; never treat a skipped check as passed.
 
       Review breadth-first: read the whole diff before going deep on any hunk,
       and keep enough turns in hand to submit. A submitted review with three
@@ -110,3 +131,40 @@ steps:
         tests_run: { type: boolean, description: "did you run the suite yourself" }
         test_summary: { type: string }
         reasoning: { type: string }
+
+  - id: verify-findings
+    name: Verify the reported findings
+    tools: [bash, read, grep, glob]
+    budget: { max_turns: 25, max_tool_calls: 70, max_wall_sec: 600 }
+    prompt: |
+      Independently check every finding in {{ json .Steps.review.findings }}
+      against the current diff and surrounding callers. Reproduce suspected bugs
+      with read-only commands where possible. Reject unsupported claims and check
+      whether the test evidence supports {{ .Steps.review.verdict }}. Do not edit
+      files, commit, publish, or post comments. Submit confirmed findings and
+      rejected claims, each with file/line evidence and verification results.
+    output_schema:
+      type: object
+      required: [confirmed, rejected, verification]
+      properties:
+        confirmed: { type: array, items: { type: string } }
+        rejected: { type: array, items: { type: string } }
+        verification: { type: string }
+
+  - id: report
+    name: Prepare the review handoff
+    tools: []
+    budget: { max_turns: 5, max_wall_sec: 120 }
+    prompt: |
+      Produce the final local review handoff from the survey
+      {{ json .Steps.survey }}, review {{ json .Steps.review }}, and independent
+      verification {{ json .Steps.verify-findings }}. Only confirmed findings may
+      justify request_changes. Include actionable file/line references, test
+      evidence, limitations, and the next action for the author. Do not publish.
+    output_schema:
+      type: object
+      required: [verdict, summary, next_actions]
+      properties:
+        verdict: { type: string, enum: [approve, approve_with_comments, request_changes] }
+        summary: { type: string }
+        next_actions: { type: array, items: { type: string } }

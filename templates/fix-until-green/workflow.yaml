@@ -60,6 +60,7 @@ steps:
     steps:
       - id: fix
         name: Fix the first failure
+        requires_approval: true
         prompt: |
           Round {{ .Index }} of at most 4. The test suite is red. Its last output:
 
@@ -84,6 +85,29 @@ steps:
           bash "$f" 2>&1 | tail -n 80; exit ${PIPESTATUS[0]}
         shell: bash
 
+  - id: review
+    name: Review the repair against the original failure
+    tools: [bash, read, grep, glob]
+    max_turns: 8
+    prompt: |
+      Baseline test result: {{ json .Steps.baseline }}
+      Repair rounds and final test result (empty if the baseline passed): {{ json .Steps.repair }}
+      Test command: {{ .Input.test_command }}
+      Inspect git diff and these baseline and final test results. Identify unrelated changes,
+      weakened assertions, or missing regression coverage. Do not edit or commit. Submit
+      approved=false when the repair is unsafe; a passing suite alone is not approval.
+    output_schema:
+      type: object
+      required: [approved, findings]
+      properties:
+        approved: { type: boolean }
+        findings: { type: array, items: { type: string } }
+    gates:
+      - field: approved
+        equals: false
+        action: fail
+        message: Repair review found unresolved risks.
+
   - id: commit
     name: Commit the fix on a branch
     when:
@@ -95,4 +119,25 @@ steps:
       git add -A
       git commit -m "fix: green after {{ .Steps.repair.count }} repair round(s)"
       git log -1 --stat
+    shell: bash
+
+  - id: report
+    name: Report the verified branch and changes
+    run: |
+      BASELINE="{{ .Steps.baseline }}" REPAIR="{{ .Steps.repair }}" REVIEW="{{ .Steps.review }}" COMMIT="{{ .Steps.commit }}" python3 - <<'PYTHON'
+      import json, os, subprocess
+      def result(name):
+          return json.loads(os.environ[name] or '{}')
+      baseline, repair, review, commit = (result(name) for name in ('BASELINE', 'REPAIR', 'REVIEW', 'COMMIT'))
+      final = (repair.get('last') or {}).get('check') or baseline
+      assert final.get('ok') is True, 'no passing suite result'
+      assert review.get('approved') is True, 'repair review did not approve'
+      def git(*args):
+          return subprocess.check_output(['git', *args]).decode().strip()
+      print(json.dumps({'branch': git('branch', '--show-current'), 'head': git('rev-parse', 'HEAD'),
+                        'baseline_passed': baseline.get('ok'), 'suite_passed': final['ok'],
+                        'repair_rounds': repair.get('count', 0), 'review_findings': review.get('findings', []),
+                        'committed': commit.get('ok') is True, 'working_tree': git('status', '--short'),
+                        'next_action': 'Review the local branch before approving any push.'}))
+      PYTHON
     shell: bash

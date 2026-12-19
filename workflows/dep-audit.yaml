@@ -31,6 +31,10 @@ steps:
       run: find . -type f \( -name 'package.json' -o -name 'go.mod' -o -name 'Pipfile' -o -name 'requirements.txt' -o -name 'Gemfile' -o -name 'pom.xml' -o -name 'build.gradle' -o -name 'Cargo.toml' \) 2>/dev/null | head -20
     - id: run_audit
       name: Run dependency audit
+      # Audit tools exit nonzero when they find vulnerabilities. Keep that
+      # evidence available for analysis; verification distinguishes findings
+      # from an audit that could not run.
+      continue-on-error: true
       description: Execute npm audit, pip audit, or go mod verify depending on what was found
       prompt: ""
       skills: []
@@ -58,15 +62,20 @@ steps:
         Audit output:
         {{ .Steps.run_audit.stdout }}
 
+        Audit exit status: {{ .Steps.run_audit.exitCode }}
+        Audit stderr: {{ .Steps.run_audit.stderr }}
+        A nonzero exit can mean findings or a failed audit. Distinguish them
+        from the output; absent advisory data is incomplete, never clean.
+
         Your task:
         1. Parse the audit output to extract all vulnerabilities
         2. For each vulnerability, determine if it affects a package that is imported/used in the project
         3. Classify each finding as REACHABLE or UNREACHABLE
         4. Return a structured list with: package name, vulnerability description, severity, and reachability
 
-        Be conservative: if you cannot determine reachability from the audit output alone, mark as UNREACHABLE and note that manual inspection of imports is needed.
+        Be conservative: if you cannot determine reachability from the audit output alone, set reachable=false provisionally and explicitly label its reason UNKNOWN, not proven unreachable. Inspect imports where possible.
       skills: []
-      tools: []
+      tools: [read, grep, glob]
       output_schema:
         properties:
             findings:
@@ -94,6 +103,28 @@ steps:
         type: object
       max_turns: 3
       max_attempts: 3
+    - id: verify_findings
+      name: Verify reachable findings against repository imports
+      tools: [read, grep, glob]
+      budget: { max_turns: 12, max_tool_calls: 36, max_wall_sec: 300 }
+      prompt: |
+        Manifests: {{ .Steps.detect_manifests.stdout }}
+        Audit output: {{ .Steps.run_audit }}
+        Candidate findings: {{ .Steps.analyze_reachability }}
+        Open the relevant manifests, lockfiles and calling code. For each
+        claimed reachable finding verify installed version, affected range and
+        an actual import/call path, citing file:line. Distinguish confirmed
+        unreachable findings from those whose reachability is unknown. A failed
+        audit, missing advisory data, or an empty module list is not a clean
+        security result. Do not modify files or run network commands.
+      output_schema:
+        type: object
+        required: [confirmed, unknown, evidence, audit_complete]
+        properties:
+          confirmed: { type: array, items: { type: string } }
+          unknown: { type: array, items: { type: string } }
+          evidence: { type: array, items: { type: string } }
+          audit_complete: { type: boolean }
     - id: report_findings
       name: Generate final report
       description: Create the final audit report focusing on reachable vulnerabilities
@@ -102,6 +133,10 @@ steps:
 
         Findings:
         {{ .Steps.analyze_reachability.findings }}
+
+        Independent verification: {{ .Steps.verify_findings }}
+        Report unknown reachability separately in the prose; never describe
+        unknowns or an incomplete audit as safe. Use the verified evidence.
 
         Produce a report with:
         1. Count of reachable vs unreachable vulnerabilities

@@ -16,6 +16,24 @@ input_schema:
     isolate:   { type: boolean, title: "Isolate in a git worktree", default: true }
 
 steps:
+  - id: gather
+    name: Collect evidence for the reported behavior
+    consumes: [report]
+    produces: [report_evidence]
+    tools: [read, grep, glob]
+    budget: { max_turns: 8, max_tool_calls: 24, max_wall_sec: 180 }
+    prompt: |
+      Report: {{ .Input.report }}
+      Read relevant repository instructions and locate the files, documented
+      behavior and tests that bear on this report. Submit file:line evidence
+      and missing facts. Do not edit files or read credentials.
+    output_schema:
+      type: object
+      required: [evidence, gaps]
+      properties:
+        evidence: { type: array, items: { type: string } }
+        gaps: { type: array, items: { type: string } }
+
   # ---- establishes `classification` -----------------------------------------
   - id: classify
     name: Classify the report
@@ -23,7 +41,7 @@ steps:
     soul: >-
       You classify, you do not solve. You are precise about what the report
       actually says and silent about what it does not.
-    consumes: [report]
+    consumes: [report_evidence]
     produces: [classification]
     skills: [validate-bug, repo-navigator]
     tools: [read, grep, glob, bash]
@@ -36,6 +54,8 @@ steps:
       Classify this report against the repository at {{ .WorkDir }}:
 
       {{ .Input.report }}
+
+      Repository evidence: {{ .Steps.gather }}
 
       Decide what KIND of report it is and whether it is specific enough to act
       on. Check the claim against the actual code before you call it plausible.
@@ -62,7 +82,7 @@ steps:
       You find the defect and explain it in terms of the code, with file:line.
       You do not fix it — someone else decides whether to.
     consumes: [classification]
-    produces: [triaged]
+    produces: [assessment]
     when:
       - { path: classification.kind, equals: bug }
       - { path: classification.actionable, equals: true }
@@ -70,6 +90,9 @@ steps:
     tools: [read, grep, glob, bash]
     budget: { max_turns: 30, max_tool_calls: 100, max_wall_sec: 600 }
     guardrails:
+      - deny: "*"
+        args_contain: ["git push", "gh pr", "git commit"]
+        reason: investigation reads and reports; it never changes the repository
       - deny: write
         reason: investigation reports; it does not edit
       - deny: edit
@@ -100,7 +123,7 @@ steps:
       You answer from the code in front of you and cite it. When the code does
       not answer the question, you say so rather than filling the gap.
     consumes: [classification]
-    produces: [triaged]
+    produces: [assessment]
     when:
       - { path: classification.kind, equals: question }
     skills: [repo-navigator]
@@ -130,7 +153,7 @@ steps:
       You ask the fewest questions that would make the report actionable, and
       each one is answerable without guesswork.
     consumes: [classification]
-    produces: [triaged]
+    produces: [assessment]
     when:
       - { path: classification.actionable, equals: false }
     tools: [read]
@@ -152,3 +175,51 @@ steps:
       properties:
         questions: { type: array, items: { type: string } }
         why:       { type: string, description: "what cannot be determined without them" }
+
+  - id: verify
+    name: Verify the selected route's evidence
+    consumes: [assessment]
+    produces: [verified_assessment]
+    tools: [read, grep, glob]
+    budget: { max_turns: 8, max_tool_calls: 24, max_wall_sec: 180 }
+    prompt: |
+      Original report: {{ .Input.report }}
+      Classification: {{ .Steps.classify }}
+      Selected route outputs (only the executed route will be populated):
+      Bug: {{ .Steps.investigate }}
+      Question: {{ .Steps.answer }}
+      Missing detail: {{ .Steps.request-detail }}
+      Reopen cited code and verify the route's claims. For clarification requests,
+      check that the requested facts are absent from the report and repository.
+      Submit corrected evidence, a defensible next action and unresolved gaps.
+      Do not edit files or contact anyone.
+    output_schema:
+      type: object
+      required: [supported, evidence, next_action, gaps]
+      properties:
+        supported: { type: boolean }
+        evidence: { type: array, items: { type: string } }
+        next_action: { type: string }
+        gaps: { type: array, items: { type: string } }
+
+  - id: report
+    name: Deliver verified triage and ownership
+    consumes: [verified_assessment]
+    produces: [triaged]
+    budget: { max_turns: 3, max_wall_sec: 120 }
+    prompt: |
+      Report: {{ .Input.report }}
+      Classification: {{ .Steps.classify }}
+      Verification: {{ .Steps.verify }}
+      Submit a concise handoff with component ownership, evidence, next action
+      and remaining questions. Preserve uncertainty; this workflow does not fix
+      the issue or post a response externally.
+    output_schema:
+      type: object
+      required: [summary, component, next_action, evidence, questions]
+      properties:
+        summary: { type: string }
+        component: { type: string }
+        next_action: { type: string }
+        evidence: { type: array, items: { type: string } }
+        questions: { type: array, items: { type: string } }
