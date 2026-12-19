@@ -4,6 +4,7 @@ import { api } from './api'
 import NewRunPage from './pages/NewRunPage'
 import RunPage from './pages/RunPage'
 import SkillsPage from './pages/SkillsPage'
+import EasyWorkflowPage from './pages/EasyWorkflowPage'
 import WorkflowBuilderPage from './pages/WorkflowBuilderPage'
 import SystemPage from './pages/SystemPage'
 import ModulesPage from './pages/ModulesPage'
@@ -51,6 +52,7 @@ export default function App() {
   if (r[0] === 'projects' && r[1]) {
     const p = d(r[1])
     if (r[2] === '+new') page = <WorkflowBuilderPage project={p} />
+    else if (r[2] === '+easy') page = <EasyWorkflowPage project={p} />
     else if (r[2] === '+template') page = <TemplatesPage project={p} />
     else if (r[2] && r[3] === 'edit') page = <WorkflowBuilderPage project={p} name={d(r[2])} />
     else if (r[2] && r[3] === 'run') page = <NewRunPage project={p} name={d(r[2])} />

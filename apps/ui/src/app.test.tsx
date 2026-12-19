@@ -41,7 +41,8 @@ describe('the UI a person actually downloads', () => {
     // Four places: Workflows, Waiting on you, Modules, Settings.
     for (const t of ['Workflows', 'Waiting on you', 'Modules', 'Settings']) expect(within(nav).getByText(t)).toBeTruthy()
     // Making a workflow starts from the project it goes into.
-    expect(screen.getByText('New workflow').closest('a')?.getAttribute('href')).toBe('#/projects/local/+new')
+    expect(screen.getByText('New workflow').closest('a')?.getAttribute('href')).toBe('#/projects/local/+easy')
+    expect(screen.getByText('Blank workflow').closest('a')?.getAttribute('href')).toBe('#/projects/local/+new')
   })
 
   test('a project can be STARTED from the UI, and a template copied into it', async () => {

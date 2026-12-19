@@ -275,6 +275,14 @@ export function onUnauthenticated(fn: Unauthenticated): () => void {
   return () => { unauthListeners.delete(fn) }
 }
 
+/** POST /api/dryrun (engine/dryrun.go DryRun). */
+export type DryRunReport = {
+  workflow: string; ok: boolean; shape?: string
+  steps?: Array<{ id: string; kind: string; shell?: string }>
+  problems?: Array<{ step?: string; field?: string; message: string; fatal?: boolean }>
+  cost?: { agentSteps?: number; freeSteps?: number }
+}
+
 async function j<T>(r: Promise<Response>): Promise<T> {
   const res = await r
   if (!res.ok) {
@@ -440,6 +448,9 @@ export const api = {
   /** The authoritative verdict, with no side effect: the loader, the catalog
    *  and the JSON-schema compiler, all of which live on the server. The
    *  builder mirrors what it can in TypeScript; this is the truth. */
+  /** The server's dry run of a draft (POST /api/dryrun): what would run, and why not. No model is called. */
+  dryRun: (definition: WorkflowDraft, input: Record<string, unknown> = {}) =>
+    j<DryRunReport>(post('/api/dryrun', { definition, input })),
   validateWorkflow: (definition: WorkflowDraft) =>
     j<{ valid: boolean; error?: string }>(post('/api/workflows/validate', { definition })),
   /** Create or replace a workflow. The API validates and 400s with {error} on

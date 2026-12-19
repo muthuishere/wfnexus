@@ -112,7 +112,8 @@ export default function ProjectPage({ name }: { name: string }) {
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="ghost" aria-expanded={importing} onClick={() => setImporting(v => !v)}>Import from n8n</button>
           <a href={href.fromTemplate(name)}><button className="ghost">From a template</button></a>
-          <a href={href.newWorkflow(name)}><button>New workflow</button></a>
+          <a href={href.newWorkflow(name)}><button className="ghost">Blank workflow</button></a>
+          <a href={href.easyWorkflow(name)}><button>New workflow</button></a>
         </div>
       </div>
 
