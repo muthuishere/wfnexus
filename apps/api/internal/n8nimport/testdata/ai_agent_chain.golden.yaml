@@ -1,0 +1,63 @@
+name: support-triage-ai
+description: 'Imported from n8n workflow "Support triage (AI)". Review each step before running it: see the import warnings.'
+"on":
+  workflow_dispatch: null
+input_schema:
+  type: object
+steps:
+  - id: get_tickets
+    name: Get tickets
+    run: |-
+      curl --fail-with-body --silent --show-error --location -X GET \
+        "https://desk.example.com/api/tickets?state=open"
+  - id: summarize
+    name: Summarize
+    needs:
+      - get_tickets
+    prompt: |
+      You are a terse support lead.
+
+      Summarize these tickets in five bullets:
+      [n8n expression: $json.tickets]
+
+      Submit your answer as `output`.
+
+      Data from the earlier steps:
+      get_tickets: {{ .Steps.get_tickets }}
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+  - id: triage_agent
+    name: Triage Agent
+    needs:
+      - summarize
+    prompt: |
+      You are an on-call triage agent. Be conservative.
+
+      Decide which tickets need an engineer today and say why.
+
+      Submit your answer as `output`.
+
+      Data from the earlier steps:
+      summarize: {{ .Steps.summarize }}
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+
+# --- warnings ---
+# node "OpenAI Chat Model" used the n8n credential openAiApi ("OpenAI prod"). Credentials are not part of an n8n export and are never written to a workflow file: provide the secret to the step as an environment variable (for example OPENAIAPI) or connect the service in WFNexus
+# node "Summarize": the n8n expression { { $json.tickets } } was left in the prompt as a note; the earlier steps' output is attached to the prompt instead
+# node "Summarize": the n8n model node "OpenAI Chat Model" (@n8n/n8n-nodes-langchain.lmChatOpenAi, model gpt-4o-mini) was not carried; the step uses the WFNexus default model. Set `model:` on the step to choose one
+# node "Triage Agent": the n8n model node "Anthropic Chat Model" (@n8n/n8n-nodes-langchain.lmChatAnthropic, model claude-sonnet) was not carried; the step uses the WFNexus default model. Set `model:` on the step to choose one
+# node "Triage Agent": the attached n8n node "Calculator" (@n8n/n8n-nodes-langchain.toolCalculator) was not carried; the step has no tools. List the skills, tools or MCP servers it needs on the step
+# node "Triage Agent": the n8n memory node "Window Buffer Memory" (@n8n/n8n-nodes-langchain.memoryBufferWindow) was not carried; the step starts without conversation memory

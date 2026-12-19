@@ -605,6 +605,10 @@ workflow carrying `template:`, loaded and validated by the same code as everythi
 template that would not run is caught at boot rather than by the first person who copies it. A
 project ships its own the same way.
 
+Coming from n8n? `wfx import n8n <export.json>` converts an n8n workflow export into a draft
+workflow to review, with a warning for everything it could not carry over:
+[`docs/import-n8n.md`](docs/import-n8n.md).
+
 A server that wants none of them sets `templates: off` in its config (or `WFX_TEMPLATES=off`):
 the templates source is not loaded at all, so no gallery and no `BROKEN` template lines at boot.
 
@@ -756,6 +760,7 @@ State: `workflow_runs` → `step_runs` (status, attempts, turns, validated `outp
 ```
 GET  /api/workflows                    POST /api/workflows/reload
 POST /api/workflows/{name}/runs        GET  /api/runs            GET /api/runs/{id}
+POST /api/workflows/import/n8n         an n8n export in, {name, yaml, definition, warnings, nodes, steps} out; saves nothing
 GET  /api/runs/{id}/events             SSE, ?after=<id> replays the backlog
 POST /api/runs/{id}/approve|reject|input|retry|cancel
 GET  /api/workers                      the pool + the join command

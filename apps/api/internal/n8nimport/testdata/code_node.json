@@ -1,0 +1,19 @@
+{
+  "name": "Code nodes",
+  "nodes": [
+    {"name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+    {"name": "Fetch rows", "type": "n8n-nodes-base.httpRequest", "typeVersion": 3, "parameters": {"url": "https://data.example.com/rows.json"}},
+    {"name": "Total amounts", "type": "n8n-nodes-base.code", "typeVersion": 2,
+     "parameters": {"jsCode": "const rows = JSON.parse(process.env.N8N_INPUT || '{}');\nlet total = 0;\nfor (const item of $input.all()) {\n  total += item.json.amount;\n}\nconsole.log(`total: ${total} \"quoted\" $HOME`);\nreturn [{ json: { total } }];"}},
+    {"name": "Template code", "type": "n8n-nodes-base.function", "typeVersion": 1,
+     "parameters": {"functionCode": "const tpl = 'Hello {{ name }}';\nreturn items.map(i => ({ json: { text: tpl.replace('{{ name }}', i.json.name) } }));"}},
+    {"name": "Py", "type": "n8n-nodes-base.code", "typeVersion": 2,
+     "parameters": {"language": "python", "pythonCode": "for item in _input.all():\n    item.json['seen'] = True\nreturn _input.all()"}}
+  ],
+  "connections": {
+    "Start": {"main": [[{"node": "Fetch rows", "type": "main", "index": 0}]]},
+    "Fetch rows": {"main": [[{"node": "Total amounts", "type": "main", "index": 0}, {"node": "Template code", "type": "main", "index": 0}]]},
+    "Total amounts": {"main": [[{"node": "Py", "type": "main", "index": 0}]]},
+    "Template code": {"main": [[{"node": "Py", "type": "main", "index": 0}]]}
+  }
+}

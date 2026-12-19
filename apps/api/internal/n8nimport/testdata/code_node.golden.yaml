@@ -1,0 +1,66 @@
+name: code-nodes
+description: 'Imported from n8n workflow "Code nodes". Review each step before running it: see the import warnings.'
+"on":
+  workflow_dispatch: null
+input_schema:
+  type: object
+steps:
+  - id: fetch_rows
+    name: Fetch rows
+    run: |-
+      curl --fail-with-body --silent --show-error --location -X GET \
+        "https://data.example.com/rows.json"
+  - id: total_amounts
+    name: Total amounts
+    needs:
+      - fetch_rows
+    run: |-
+      export N8N_INPUT="{{ .Steps.fetch_rows }}"
+      cat > n8n_total_amounts.js <<'N8N_CODE_EOF'
+      const rows = JSON.parse(process.env.N8N_INPUT || '{}');
+      let total = 0;
+      for (const item of $input.all()) {
+        total += item.json.amount;
+      }
+      console.log(`total: ${total} "quoted" $HOME`);
+      return [{ json: { total } }];
+      N8N_CODE_EOF
+      node n8n_total_amounts.js
+  - id: template_code
+    name: Template code
+    needs:
+      - fetch_rows
+    prompt: |
+      This step replaces the n8n code node "Template code". Apply the logic of this code to the data below and submit the result as `output` (JSON as text when it is structured). Do not run the code; follow what it does.
+
+          const tpl = 'Hello [n8n expression: name]';
+          return items.map(i => ({ json: { text: tpl.replace('[n8n expression: name]', i.json.name) } }));
+
+      Data from the earlier steps:
+      fetch_rows: {{ .Steps.fetch_rows }}
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+  - id: py
+    name: Py
+    needs:
+      - total_amounts
+      - template_code
+    run: |-
+      cat > n8n_py.py <<'N8N_CODE_EOF'
+      for item in _input.all():
+          item.json['seen'] = True
+      return _input.all()
+      N8N_CODE_EOF
+      python3 n8n_py.py
+
+# --- warnings ---
+# node "Total amounts" (code) runs as a plain node script: n8n's runtime ($input, $json, items, the returned items) does not exist there. The previous step's output is in the environment variable N8N_INPUT (JSON) when there is exactly one; print the result to stdout and adapt the script
+# node "Template code": the n8n expression { { name } } was left in the prompt as a note; the earlier steps' output is attached to the prompt instead
+# node "Template code" (code) could not be written as a safe `run:` step, so an agent step carries the code as a description; review the step, or move the code into a script file beside the workflow
+# node "Py" (code) runs as a plain python3 script: n8n's runtime ($input, $json, items, the returned items) does not exist there. The previous step's output is in the environment variable N8N_INPUT (JSON) when there is exactly one; print the result to stdout and adapt the script

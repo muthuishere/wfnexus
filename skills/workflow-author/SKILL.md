@@ -56,6 +56,14 @@ you to.
 | "here is my script / Actions file" | **convert** | `assets/steps/step-convert.md` |
 | "look at this draft" | **review** | `assets/steps/step-review.md` |
 
+An n8n workflow is a **convert** with a head start: `wfx import n8n <export.json> --name <name>`
+writes a draft `<name>.yaml` and prints a warning for everything it could not carry over
+(`--out -` prints it, `--json` for JSON). It is a draft, not a 1:1 migration: credentials are
+never imported, unknown nodes and complex n8n expressions become placeholders to rewrite, a
+webhook trigger is not converted, and outward-facing nodes arrive with `requires_approval: true`.
+Read every warning with the user, then review and dry run it like any other draft
+(`docs/import-n8n.md`).
+
 Every mode ends the same way: `assets/steps/step-dryrun.md`, then
 `assets/steps/step-handover.md`. A draft you have not dry run is not finished, and a
 hand-over without its assumptions is not honest.

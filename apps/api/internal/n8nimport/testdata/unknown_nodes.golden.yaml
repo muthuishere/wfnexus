@@ -1,0 +1,200 @@
+name: leads-to-sheet-mail
+description: 'Imported from n8n workflow "Leads to sheet & mail". Review each step before running it: see the import warnings.'
+"on":
+  workflow_dispatch: null
+input_schema:
+  type: object
+steps:
+  - id: read_feed
+    name: Read feed
+    prompt: |
+      This step stands in for the n8n node "Read feed" (type n8n-nodes-base.rssFeedRead), which has no direct WFNexus equivalent yet. It has no tools: describe in `output` exactly what the node would have done with the data below, so a person can do it or wire the step up.
+
+      The node's parameters, as n8n stored them:
+          {
+            "url": "https://blog.example.com/feed.xml"
+          }
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+  - id: append_row
+    name: Append row
+    needs:
+      - read_feed
+    requires_approval: true
+    prompt: |
+      This step stands in for the n8n node "Append row" (type n8n-nodes-base.googleSheets), which has no direct WFNexus equivalent yet. It has no tools: describe in `output` exactly what the node would have done with the data below, so a person can do it or wire the step up.
+
+      The node's parameters, as n8n stored them:
+          {
+            "columns": {
+              "value": {
+                "email": "=[n8n expression: $json.email]"
+              }
+            },
+            "documentId": {
+              "value": "1AbCdEf"
+            },
+            "operation": "append",
+            "sheetName": {
+              "value": "Leads"
+            }
+          }
+
+      Data from the earlier steps:
+      read_feed: {{ .Steps.read_feed }}
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+  - id: send_welcome_mail
+    name: Send welcome mail
+    needs:
+      - append_row
+    requires_approval: true
+    prompt: |
+      This step stands in for the n8n node "Send welcome mail" (type n8n-nodes-base.emailSend), which has no direct WFNexus equivalent yet. It has no tools: describe in `output` exactly what the node would have done with the data below, so a person can do it or wire the step up.
+
+      The node's parameters, as n8n stored them:
+          {
+            "fromEmail": "hello@example.com",
+            "options": {
+              "password": "[not copied: secret]"
+            },
+            "subject": "Welcome",
+            "text": "Glad you are here.",
+            "toEmail": "=[n8n expression: $json.email]"
+          }
+
+      Data from the earlier steps:
+      append_row: {{ .Steps.append_row }}
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+  - id: route
+    name: Route
+    needs:
+      - append_row
+    prompt: |
+      Pick one branch. This step replaces the n8n switch node "Route".
+
+      The rules, as n8n stored them (outputs are numbered from 0 in rule order):
+          {
+            "rules": {
+              "values": [
+                {
+                  "conditions": {
+                    "conditions": [
+                      {
+                        "leftValue": "=[n8n expression: $json.tier]",
+                        "operator": {
+                          "operation": "equals",
+                          "type": "string"
+                        },
+                        "rightValue": "vip"
+                      }
+                    ]
+                  },
+                  "outputKey": "vip"
+                },
+                {
+                  "outputKey": "rest"
+                }
+              ]
+            }
+          }
+
+      Evaluate them against the data below and submit `branch`: the number of the first matching output, as a string. Do nothing else.
+
+      Data from the earlier steps:
+      append_row: {{ .Steps.append_row }}
+    output_schema:
+      additionalProperties: false
+      properties:
+        branch:
+          description: the number of the matching output, from 0
+          type: string
+      required:
+        - branch
+      type: object
+  - id: page_sales
+    name: Page sales
+    needs:
+      - route
+    when:
+      - path: route.branch
+        equals: "0"
+    requires_approval: true
+    prompt: |
+      This step stands in for the n8n node "Page sales" (type n8n-nodes-base.telegram), which has no direct WFNexus equivalent yet. It has no tools: describe in `output` exactly what the node would have done with the data below, so a person can do it or wire the step up.
+
+      The node's parameters, as n8n stored them:
+          {
+            "chatId": "-100123",
+            "text": "VIP lead"
+          }
+
+      Data from the earlier steps:
+      route: {{ .Steps.route }}
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+  - id: some_custom_thing
+    name: Some Custom Thing
+    needs:
+      - route
+    when:
+      - path: route.branch
+        equals: "1"
+    requires_approval: true
+    prompt: |
+      This step stands in for the n8n node "Some Custom Thing" (type n8n-nodes-community.frobnicate), which has no direct WFNexus equivalent yet. It has no tools: describe in `output` exactly what the node would have done with the data below, so a person can do it or wire the step up.
+
+      The node's parameters, as n8n stored them:
+          {
+            "mode": "wild"
+          }
+
+      Data from the earlier steps:
+      route: {{ .Steps.route }}
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+
+# --- warnings ---
+# trigger "Poll CRM" (type n8n-nodes-base.hubspotTrigger) has no direct equivalent; the workflow starts by hand or by API (`workflow_dispatch`). Add `on.schedule` or `on.repository_dispatch` to start it another way
+# node "Append row" used the n8n credential googleSheetsOAuth2Api ("Sheets (marketing)"). Credentials are not part of an n8n export and are never written to a workflow file: provide the secret to the step as an environment variable (for example GOOGLESHEETSOAUTH2API) or connect the service in WFNexus
+# node "Send welcome mail" used the n8n credential smtp ("SMTP relay"). Credentials are not part of an n8n export and are never written to a workflow file: provide the secret to the step as an environment variable (for example SMTP) or connect the service in WFNexus
+# node "Read feed" (type n8n-nodes-base.rssFeedRead) has no direct equivalent; review the step: it is a placeholder agent step that describes the node and does not perform it
+# node "Append row": the n8n expression { { $json.email } } was left in the prompt as a note; the earlier steps' output is attached to the prompt instead
+# node "Append row" (type n8n-nodes-base.googleSheets) has no direct equivalent; review the step: it is a placeholder agent step that describes the node and does not perform it
+# node "Send welcome mail": the n8n expression { { $json.email } } was left in the prompt as a note; the earlier steps' output is attached to the prompt instead
+# node "Send welcome mail" (type n8n-nodes-base.emailSend) has no direct equivalent; review the step: it is a placeholder agent step that describes the node and does not perform it
+# node "Route": the n8n expression { { $json.tier } } was left in the prompt as a note; the earlier steps' output is attached to the prompt instead
+# node "Route" (switch) became an agent step that picks a branch and submits `branch`; the steps after it carry `when` on route.branch. Review the rules
+# node "Page sales" (type n8n-nodes-base.telegram) has no direct equivalent; review the step: it is a placeholder agent step that describes the node and does not perform it
+# node "Some Custom Thing" (type n8n-nodes-community.frobnicate) has no direct equivalent; review the step: it is a placeholder agent step that describes the node and does not perform it

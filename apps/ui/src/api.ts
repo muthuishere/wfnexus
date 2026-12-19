@@ -389,6 +389,14 @@ function actor(): string {
   return a
 }
 
+/** What converting an n8n export answers with. `warnings` is what could not be
+ *  carried over exactly, one line each. */
+export type N8NImport = {
+  name: string; yaml: string; warnings: string[]; nodes: number; steps: number
+  /** the same workflow as a definition, when the server sends it */
+  definition?: WorkflowDraft
+}
+
 export const api = {
   /** Asked once on load. It never 401s on a loopback install with no users —
    *  it answers {authenticated:false, loopback:true} instead. */
@@ -443,6 +451,22 @@ export const api = {
     j<Workflow | { ok: boolean; proposal: unknown }>(fetch(`/api/workflows/${encodeURIComponent(name)}${project ? `?project=${encodeURIComponent(project)}` : ''}`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ definition }),
+    })),
+  /** Convert an n8n workflow export into a WFNexus workflow file (POST
+   *  /api/workflows/import/n8n). The body is the n8n export as it was
+   *  downloaded. Only converts: nothing is saved until saveWorkflowYaml. */
+  importN8N: (json: string, name?: string) =>
+    j<N8NImport>(fetch(`/api/workflows/import/n8n${name ? `?name=${encodeURIComponent(name)}` : ''}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: json,
+    })),
+  /** Save a workflow that exists as a YAML file rather than as a builder draft
+   *  (an import). Same call as saveWorkflow, and the same two answers; the
+   *  body carries the file as `yaml`, and the `definition` too when the
+   *  converter returned one. */
+  saveWorkflowYaml: (name: string, yaml: string, project?: string, definition?: WorkflowDraft) =>
+    j<Workflow | { ok: boolean; proposal: unknown }>(fetch(`/api/workflows/${encodeURIComponent(name)}${project ? `?project=${encodeURIComponent(project)}` : ''}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(definition ? { definition, yaml } : { yaml }),
     })),
   skills: () => j<SkillRegistry>(fetch('/api/skills')),
   skillSources: () => j<SkillSourceInfo[]>(fetch('/api/skill-sources')),

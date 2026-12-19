@@ -119,7 +119,7 @@ func run(args []string) error {
 	case "eval":
 		return cmdEval(rest)
 	case "import":
-		return importRepo(rest)
+		return importCmd(rest)
 	case "projects", "project":
 		return projects(rest)
 	case "sources":
@@ -290,6 +290,7 @@ func usage() {
   wfx lint [path...]             validate local workflows; requires >= 5 real steps
   wfx dryrun <workflow> [-i k=v]   would it run here? no model, no repo, no writes
   wfx eval <workflow> --corpus f.yaml --providers a,b [--json]  the portability matrix: same workflow, N backends, pass/tokens/$
+  wfx import n8n <file.json|-> [--name <workflow-name>] [--out <file.yaml>] [--apply] [--json]  convert an n8n workflow export into a workflow file (--out - prints it; --force overwrites; --apply installs it)
   wfx judge -q q.yaml --items f.jsonl  calibrated typed questions per item (JEV); bands no|uncertain|yes
   wfx projects                     every project: workflows and run activity
   wfx project add <repo> [--as n] [--category c]  add a repo that has .wfx/workflows/

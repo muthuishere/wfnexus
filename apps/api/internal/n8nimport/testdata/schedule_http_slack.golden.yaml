@@ -1,0 +1,53 @@
+name: daily-status-slack
+description: 'Imported from n8n workflow "Daily Status -> Slack". Review each step before running it: see the import warnings.'
+"on":
+  schedule:
+    - cron: 30 9 * * *
+  workflow_dispatch: null
+input_schema:
+  type: object
+steps:
+  - id: fetch_status
+    name: Fetch status
+    run: |-
+      curl --fail-with-body --silent --show-error --location -X GET --get \
+        -H "Accept: application/json" \
+        -H "Authorization: ${N8N_HEADER_AUTHORIZATION}" \
+        --data-urlencode "page=1" \
+        "https://status.example.com/api/v2/summary.json"
+  - id: post_to_slack
+    name: Post to Slack
+    needs:
+      - fetch_status
+    requires_approval: true
+    prompt: |
+      This step stands in for the n8n node "Post to Slack" (type n8n-nodes-base.slack), which has no direct WFNexus equivalent yet. It has no tools: describe in `output` exactly what the node would have done with the data below, so a person can do it or wire the step up.
+
+      The node's parameters, as n8n stored them:
+          {
+            "channelId": {
+              "value": "#ops"
+            },
+            "operation": "post",
+            "resource": "message",
+            "select": "channel",
+            "text": "=Status today: [n8n expression: $json.status.description]"
+          }
+
+      Data from the earlier steps:
+      fetch_status: {{ .Steps.fetch_status }}
+    output_schema:
+      properties:
+        output:
+          description: the result of this step
+          type: string
+      required:
+        - output
+      type: object
+
+# --- warnings ---
+# trigger "Every morning": the schedule was carried as cron in UTC; n8n runs schedules in the workflow's timezone (Europe/Berlin), so shift the hours if that is not UTC
+# node "Post to Slack" used the n8n credential slackApi ("Ops Slack bot"). Credentials are not part of an n8n export and are never written to a workflow file: provide the secret to the step as an environment variable (for example SLACKAPI) or connect the service in WFNexus
+# node "Fetch status": the value of header "Authorization" was not copied (secrets stay out of workflow files); the step reads it from the environment variable N8N_HEADER_AUTHORIZATION
+# node "Post to Slack": the n8n expression { { $json.status.description } } was left in the prompt as a note; the earlier steps' output is attached to the prompt instead
+# node "Post to Slack" (type n8n-nodes-base.slack) has no direct equivalent; review the step: it is a placeholder agent step that describes the node and does not perform it

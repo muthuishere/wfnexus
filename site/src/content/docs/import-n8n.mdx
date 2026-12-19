@@ -1,0 +1,88 @@
+---
+title: Import from n8n
+description: Convert an n8n workflow export into a wfnexus workflow in YAML, from the CLI, the UI or the API. A draft to review, not a 1:1 migration.
+---
+
+`wfx import n8n` converts an n8n workflow export (the JSON from n8n's **Download** or **Export**)
+into a wfnexus workflow in YAML. It is a **starting draft to review**, not a guaranteed 1:1
+migration: every node is mapped to the closest wfnexus step, and whatever does not map is said in
+a warning. Every converted workflow is checked by the normal loader.
+
+```bash
+wfx import n8n daily-report.n8n.json                  # writes <name>.yaml in the current directory
+wfx import n8n daily-report.n8n.json --name daily-report --out daily-report.yaml
+wfx import n8n daily-report.n8n.json --out -          # print the YAML, write nothing
+cat daily-report.n8n.json | wfx import n8n -          # read the export from stdin
+wfx import n8n daily-report.n8n.json --apply          # convert, then send it to the signed-in server
+```
+
+The full form is
+`wfx import n8n <file.json|-> [--name <workflow-name>] [--out <file.yaml>|-] [--apply] [--json] [--force]`.
+The conversion runs locally. `--apply` sends the result to the signed-in server like `wfx apply`,
+`--json` prints the result as JSON, and `--force` overwrites an existing file. Warnings go to
+stderr, so `--out -` gives clean YAML on stdout.
+
+A sample export to try it on is in the repository at
+[`examples/n8n/`](https://github.com/muthuishere/wfnexus/tree/main/examples/n8n).
+
+## In the web UI
+
+On the workflows page choose **Import from n8n**: pick the export file or paste the JSON, press
+**Convert**, review the YAML and the warnings, then press **Save workflow**. Nothing is saved
+before that last step.
+
+## Over the API
+
+```bash
+curl -sS -X POST "$WFX_SERVER/api/workflows/import/n8n?name=daily-report" \
+  -H "Authorization: Bearer $WFX_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data-binary @daily-report.n8n.json
+```
+
+The body is the n8n export JSON; `?name=` is optional. The answer is
+`{name, yaml, warnings, nodes, steps}`. The endpoint only converts: save the workflow by sending
+the `yaml` to the usual `PUT /api/workflows/{name}`.
+
+## How nodes are mapped
+
+| n8n | wfnexus |
+|---|---|
+| connections between nodes | `needs:` on the step |
+| HTTP Request | a `run:` step with `curl` |
+| Execute Command | a `run:` step |
+| Code / Function | a `run:` step with `node`, or a `prompt:` step to review |
+| AI / LLM nodes | a `prompt:` step |
+| If / Switch / Filter | `when:` on the following steps, where the condition is simple |
+| Schedule trigger | the workflow's schedule, where it converts |
+| Manual trigger | dropped (any workflow can be started by hand) |
+| Webhook trigger | not converted; a warning tells you to expose the workflow instead |
+| Sticky note | dropped |
+| a disabled node | skipped, with a warning |
+| an unknown node type | a placeholder `prompt:` step to review, with a warning |
+
+Outward-facing nodes get `requires_approval: true`: Slack, email, Telegram, Discord, GitHub, an
+HTTP request that is not a GET, and the like. The run stops before such a step until a person
+approves it; see [Human gates](/wfnexus/concepts/human-gates/).
+
+## What is not carried over
+
+- **Credentials.** An n8n export carries only the names of credentials, never their values, and
+  the import never reads or stores one. A warning lists the secrets and environment variables to
+  set; see [Env store and secrets](/wfnexus/concepts/env-and-secrets/).
+- **Complex expressions.** An n8n expression such as `={{ $json.x }}` is translated only when it
+  is simple. Anything else is replaced by a placeholder, with a warning.
+- **Webhook triggers.** Expose the workflow instead.
+- **Branching that is not simple.** Review any If / Switch / Filter that did not become `when:`.
+- **Disabled nodes and sticky notes.**
+- **Unknown node types.** Each becomes a placeholder `prompt:` step to rewrite.
+
+## After importing
+
+1. Read every warning. Each one is something the import did not do for you.
+2. Read the YAML step by step. Rewrite each placeholder step and placeholder expression.
+3. Set the secrets and environment variables the warnings list.
+4. Check each `requires_approval: true` gate is where you want a person to decide.
+5. Validate it: `wfx validate <name>.yaml`.
+6. Dry-run it: `wfx dryrun <name>`. No model is called.
+7. Run it, and read the results of the first run before you schedule it.

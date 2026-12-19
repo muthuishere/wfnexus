@@ -1,0 +1,101 @@
+{
+  "name": "Daily report",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1-5"
+            }
+          ]
+        }
+      },
+      "name": "Every weekday at 9",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "id": "0b6c1c1e-5a0f-4a52-9d53-3d1f6a1c0001"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://status.example.com/api/v1/incidents?since=24h",
+        "options": {}
+      },
+      "name": "Fetch incidents",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0],
+      "id": "0b6c1c1e-5a0f-4a52-9d53-3d1f6a1c0002"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o-mini"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "Summarise the incidents of the last 24 hours in five short bullets. Say which are still open. Use only the data given."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Summarise incidents",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [440, 0],
+      "id": "0b6c1c1e-5a0f-4a52-9d53-3d1f6a1c0003",
+      "credentials": {
+        "openAiApi": {
+          "id": "1",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "#ops-daily"
+        },
+        "text": "={{ $json.message.content }}",
+        "otherOptions": {}
+      },
+      "name": "Post to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [660, 0],
+      "id": "0b6c1c1e-5a0f-4a52-9d53-3d1f6a1c0004",
+      "credentials": {
+        "slackApi": {
+          "id": "2",
+          "name": "Slack account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every weekday at 9": {
+      "main": [[{ "node": "Fetch incidents", "type": "main", "index": 0 }]]
+    },
+    "Fetch incidents": {
+      "main": [[{ "node": "Summarise incidents", "type": "main", "index": 0 }]]
+    },
+    "Summarise incidents": {
+      "main": [[{ "node": "Post to Slack", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

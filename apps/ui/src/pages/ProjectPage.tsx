@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import EnvStore from '../components/EnvStore'
 import Changes from '../components/Changes'
+import ImportN8N from '../components/ImportN8N'
 import StateStore from '../components/StateStore'
 import Crumbs, { Tabs } from '../components/Crumbs'
 import { api, type Project, type Run, type Workflow } from '../api'
@@ -24,6 +25,7 @@ export default function ProjectPage({ name }: { name: string }) {
   const [err, setErr] = useState('')
   const [tab, setTab] = useState<Tab>('workflows')
   const [q, setQ] = useState('')
+  const [importing, setImporting] = useState(false)
   const cats = useCategories()
 
   const load = useCallback(() => {
@@ -108,6 +110,7 @@ export default function ProjectPage({ name }: { name: string }) {
           <p className="mono">{project.url || project.repo || project.dir}</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
+          <button className="ghost" aria-expanded={importing} onClick={() => setImporting(v => !v)}>Import from n8n</button>
           <a href={href.fromTemplate(name)}><button className="ghost">From a template</button></a>
           <a href={href.newWorkflow(name)}><button>New workflow</button></a>
         </div>
@@ -120,6 +123,8 @@ export default function ProjectPage({ name }: { name: string }) {
             {project.problems.map((p, i) => <li key={i}><span className="mono">{p.location}</span> — {p.reason}</li>)}
           </ul>
         </div>)}
+
+      {importing && <ImportN8N project={name} onClose={() => setImporting(false)} />}
 
       <Tabs<Tab> value={tab} onChange={setTab} tabs={[
         { key: 'workflows', label: 'Workflows', count: mine.length },
