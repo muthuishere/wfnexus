@@ -1,7 +1,8 @@
 # A COMMAND, THEN A VERDICT. The judge is a small model with typed questions —
-# a fraction of a cent to decide something a full agent would charge turns for.
+# one cheap call to decide something a full agent would spend turns on.
+# Read-only diagnostic example; no write/act step needs approval.
 name: example-judge-routes
-description: Run the suite; if it failed, classify the failure without an agent.
+description: Run the suite and classify its outcome without an agent.
 on: { workflow_dispatch: {} }
 steps:
   - id: suite
@@ -15,13 +16,9 @@ steps:
         stderr:   { type: string }
 
   - id: classify
-    # `when:` skips the step entirely when the facts do not call for it, so a
-    # green suite costs nothing at all.
-    when:
-      - path: suite.ok
-        equals: false
     judge:
       state: |
+        Suite passed: {{ .Steps.suite.ok }}
         {{ .Steps.suite.stdout }}
       questions:
         flaky:
@@ -35,17 +32,49 @@ steps:
           levels: ["cosmetic", "annoying", "blocks a user", "data loss"]
         owner:
           type: choice
-          instructions: "Who should look at this?"
+          instructions: "Who should look at a failure, or is the suite clean?"
           options:
             author: "the person who changed the code is asked to look"
             infra:  "the build machine is investigated, not the change"
-            ignore: "it is noise and the run ends here"
+            clean: "the suite passed and needs no failure owner"
       gates:
         - question: flaky
           at_least: 0.7
           action: fail
           message: "Looks like the environment, not the code."
-        - question: owner
-          is: ignore
-          action: fail
-          message: "Classified as noise."
+
+  - id: evidence
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Read the suite result and relevant tests. If it passed, identify what was actually tested; otherwise establish which assertion or environment precondition failed using {{ .Steps.suite.stdout }} and the classify verdict.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: recommend
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Using the evidence summary {{ .Steps.evidence.summary }}, decide whether further diagnosis is needed and name a concrete next command and owner if so; do not change the repository.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: report
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Combine {{ .Steps.evidence.summary }} and {{ .Steps.recommend.summary }} into an actionable incident handoff with evidence, owner and next check.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }

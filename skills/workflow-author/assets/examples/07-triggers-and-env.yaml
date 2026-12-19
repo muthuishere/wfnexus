@@ -1,4 +1,5 @@
 # STARTED BY SOMETHING OTHER THAN A PERSON, and needing a credential.
+# Read-only audit and reporting; no write/act step needs approval.
 #
 # Three triggers, and they compose: a person can still start it by hand while a
 # cron runs it nightly and another system POSTs on an event.
@@ -70,3 +71,31 @@ jobs:
       - id: check
         run: npx license-checker --json || true
         output_schema: *run_out
+
+  handoff:
+    needs: [audit, licences]
+    steps:
+
+      - id: assess
+        tools: [read, grep, glob]
+        budget: { max_turns: 10 }
+        prompt: >-
+          Read package.json and the lockfile. Reconcile vulnerability evidence {{ .Steps.audit.scan.stdout }} with licence findings {{ .Steps.licences.check.stdout }} and identify blockers.
+        output_schema:
+          type: object
+          additionalProperties: false
+          required: [summary]
+          properties:
+            summary: { type: string }
+
+      - id: report
+        tools: [read, grep, glob]
+        budget: { max_turns: 10 }
+        prompt: >-
+          Prepare a dependency review handoff from {{ .Steps.handoff.assess.summary }}: packages, evidence, blockers and concrete next checks. Do not publish it externally.
+        output_schema:
+          type: object
+          additionalProperties: false
+          required: [summary]
+          properties:
+            summary: { type: string }

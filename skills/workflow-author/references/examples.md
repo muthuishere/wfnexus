@@ -8,6 +8,7 @@ Open the one whose SITUATION matches, not the one whose feature matches.
 
 | the situation in front of you | open |
 |---|---|
+| "review package metadata and save a verified local artifact" | `assets/examples/11-local-manifest-review.yaml` |
 | "just run our checks / our CI" | `assets/examples/01-checks.yaml` |
 | "tell me what kind of failure this was" | `assets/examples/02-judge-routes.yaml` |
 | "don't waste an agent on rubbish input" | `assets/examples/03-decide-before-agent.yaml` |
@@ -21,17 +22,20 @@ Open the one whose SITUATION matches, not the one whose feature matches.
 
 ## What each one is really demonstrating
 
-**01 — nothing costs anything.** Three jobs of pure `run:` steps, running at
+**01 — nothing costs anything.** Five jobs of pure `run:` steps, running at
 once. No model is called. Start here when a command can answer the question,
-and notice that it is a complete, useful workflow with no agent in it at all.
+and notice that it is a complete, useful workflow with no agent in it at all: build, tests, vet,
+race detection and formatting.
 
-**02 — a verdict is cheap.** A command, then a `judge:` step: typed questions
-on a small model, a fraction of a cent. Also shows `when:` skipping a step
+**02 — a verdict is cheap.** A command, then a `judge:` step and an
+evidence-backed handoff: typed questions
+on a small model, one cheap call. Also shows `when:` skipping a step
 entirely when the facts do not call for it, so a green suite costs nothing.
 
 **03 — the cheap gate in front of the expensive one.** `decide:` runs BEFORE
-the agent on the same step, so a fraction of a cent decides whether turns get
-spent at all. The agent reads the verdict as `{{ .Decide.actionable }}`.
+the agent on the same step, so one cheap classifier call decides whether turns get
+spent at all. The agent reads the verdict as `{{ .Decide.actionable }}`;
+scope, plan, verification and reporting complete the handoff.
 
 **04 — the typed hand-off.** The reason the platform exists. Five phases, four
 contracts, and no phase can give work to the next until its output validates —
@@ -44,11 +48,15 @@ step would otherwise fill its whole context with code it read once.
 
 **10 — it remembers.** A step output dies with its run, so a scheduled workflow
 re-reads the world every time. `{{ .Workflow.last_id }}` on the way in and a
-`state:` block on the way out make it incremental. Four scopes — `.Step`,
+`state:` block after the approved report is verified make it incremental. The local
+event spool is snapshotted, assessed, written to an approved report, verified
+against the exact pending IDs, checkpointed and reported. The cursor is computed
+from the snapshot, never from model output. Four scopes — `.Step`,
 `.Workflow`, `.Project`, `.Global` — and they do NOT fall back to one another.
 
 **06 — the order is derived.** `goal:` plus `consumes`/`produces`: the planner
-works out the order and re-derives it after every step. Do not also write
+works out the order and re-derives it after every step. The final report consumes
+the verdict. Do not also write
 `needs:` — that is a second, conflicting order.
 
 **07 — started by something other than a person.** Three triggers that compose,

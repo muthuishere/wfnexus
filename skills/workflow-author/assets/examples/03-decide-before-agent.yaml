@@ -1,5 +1,6 @@
 # THE CHEAP GATE IN FRONT OF THE EXPENSIVE ONE. `decide:` runs BEFORE the agent
-# on the same step, so a fraction of a cent decides whether turns are spent.
+# on the same step, so one cheap call decides whether turns are spent.
+# Read-only investigation; no write/act step needs approval.
 name: example-decide-before-agent
 description: Only investigate a report that is worth investigating.
 on: { workflow_dispatch: {} }
@@ -48,3 +49,51 @@ steps:
         found:     { type: boolean }
         component: { type: string, description: "module or file area, with a path" }
         summary:   { type: string, description: "what the source shows, not what you infer" }
+
+  - id: scope
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Using {{ .Steps.investigate.summary }}, locate the affected callers and list which user journeys can exhibit the symptom.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: plan
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Read {{ .Steps.scope.summary }} and the implementation. Propose the smallest reproduction and acceptance check without making changes.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: verify
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Independently check the claims in {{ .Steps.investigate.summary }} and {{ .Steps.plan.summary }} against the source. Flag unsupported assertions.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
+
+  - id: report
+    tools: [read, grep, glob]
+    budget: { max_turns: 10 }
+    prompt: >-
+      Prepare the triage handoff: evidence {{ .Steps.verify.summary }}, affected journeys {{ .Steps.scope.summary }}, and next steps {{ .Steps.plan.summary }}.
+    output_schema:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        summary: { type: string }
