@@ -21,8 +21,18 @@ func workflowCmd(args []string) error {
 		return decideProposal(args[1:], "reject", map[string]any{"reason": flagOf(args, "--reason", flagOf(args, "-m", ""))})
 	case "drift":
 		return workflowDrift(args[1:])
+	case "new":
+		return workflowNew(args[1:])
+	case "validate":
+		return apply(args[1:], false)
+	case "dry-run", "dryrun":
+		return workflowDryRun(args[1:])
+	case "push":
+		return workflowPush(args[1:])
+	case "publish":
+		return workflowPublish(args[1:])
 	default:
-		return fmt.Errorf("usage: wfx workflow proposals [--project p] [--workflow w] [--status s] | approve <id> | reject <id> --reason \"why\" | drift [--project p] [--propose <workflow>]")
+		return fmt.Errorf("usage: wfx workflow new <name> [--template t | --from \"sentence\"] | validate <file> | dry-run <file> [-i k=v] | push <file> [--project p] | publish <file> [--schedule \"every weekday 9am\"] | proposals [--project p] [--workflow w] [--status s] | approve <id> | reject <id> --reason \"why\" | drift [--project p] [--propose <workflow>]")
 	}
 }
 
