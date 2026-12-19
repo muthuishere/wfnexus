@@ -131,6 +131,8 @@ type Step struct {
 	// Module is the installed module whose command this step came from
 	// (task.go); the engine gives such a step that module's token.
 	Module string `yaml:"-" json:"module,omitempty"`
+	// BrowserWeb marks read-only web commands from the browser module.
+	BrowserWeb bool `yaml:"-" json:"browserWeb,omitempty"`
 	// WriteEffect marks a step expanded from a module command marked
 	// `effect: write`; WriteEntry marks that command's first step, which
 	// always requires approval. Set only by expansion, never by a file, and
@@ -176,11 +178,11 @@ type Step struct {
 	MaxAttempts  int            `yaml:"max_attempts,omitempty" json:"maxAttempts,omitempty"`
 	TimeoutSec   int            `yaml:"timeout_sec,omitempty" json:"timeoutSec,omitempty"`
 	// RequiresApproval pauses the run BEFORE this step until a human approves.
-	RequiresApproval bool   `yaml:"requires_approval,omitempty" json:"requiresApproval,omitempty"`
+	RequiresApproval bool `yaml:"requires_approval,omitempty" json:"requiresApproval,omitempty"`
 	// MinConfidence is the confidence (0-1) an agent step's output must report
 	// to continue on its own; below it the run waits for approval. nil ⇒ 0.6.
 	MinConfidence *float64 `yaml:"min_confidence,omitempty" json:"minConfidence,omitempty"`
-	Gates            []Gate `yaml:"gates,omitempty" json:"gates,omitempty"`
+	Gates         []Gate   `yaml:"gates,omitempty" json:"gates,omitempty"`
 	// Approvers names who may answer ANY pause this step raises — its approval
 	// gate, a needs_input gate, an ask_human question (ADR 0021). An entry is a
 	// user name or `role:<name>` (ADR 0017's roles). Empty ⇒ anyone the API
@@ -597,6 +599,11 @@ func (d *Definition) validate(cat Catalog) error {
 	for _, s := range d.Steps {
 		if err := reservedEnv(d.Name+"/"+s.ID, s.Env); err != nil {
 			return err
+		}
+		if s.BrowserWeb {
+			if err := webStepEnvRefused(d.Name+"/"+s.ID, s.Env); err != nil {
+				return err
+			}
 		}
 	}
 	// Mounts and sidecar files are checked BEFORE the steps, because they
@@ -1522,10 +1529,10 @@ func render(text string, data TemplateData, option string) (string, error) {
 // was published from, not against the receiving machine's.
 //
 // `uses:` and `jobs:` are already expanded in a published document, so this is
-// unmarshal plus the same normalize() a loaded file gets.
+// a strict decode (an unknown key is refused) plus the same normalize() a loaded file gets.
 func ParseYAML(raw []byte) (*Definition, error) {
-	d := &Definition{}
-	if err := yaml.Unmarshal(raw, d); err != nil {
+	d, err := DecodeYAMLStrict(raw)
+	if err != nil {
 		return nil, err
 	}
 	normalize(d)
@@ -1540,9 +1547,37 @@ func MarshalYAML(d *Definition) ([]byte, error) { return yaml.Marshal(d) }
 // store's (WFX_CONVERSATION_*, …). A workflow that could set one could steer
 // a module to another credential or impersonate a run fact.
 func reservedEnv(where string, env map[string]string) error {
+	var bad, loader []string
+	for k := range env {
+		switch u := strings.ToUpper(k); {
+		case strings.HasPrefix(u, "WFX_"):
+			bad = append(bad, k)
+		case u == "NODE_OPTIONS" || u == "NODE_PATH" || u == "NODE_EXTRA_CA_CERTS" || u == "BASH_ENV" || u == "ENV" || strings.HasPrefix(u, "LD_") || strings.HasPrefix(u, "DYLD_"):
+			loader = append(loader, k)
+		}
+	}
+	if len(loader) > 0 {
+		sort.Strings(loader)
+		return fmt.Errorf("%s: env sets %s; loader variables (NODE_OPTIONS, NODE_PATH, LD_*, DYLD_*, BASH_ENV) would run code of the workflow's choosing inside platform modules and are refused", where, strings.Join(loader, ", "))
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	sort.Strings(bad)
+	return fmt.Errorf("%s: env sets %s; WFX_* variables are provided by the platform or the env store (wfx env), never by a workflow; admin settings are the operator's", where, strings.Join(bad, ", "))
+}
+
+// webStepEnvRefused refuses, on a browser web step, the variables that change which program runs
+// or where it connects: the step holds a politeness token. (The engine also hands the step an
+// allow-listed environment, so anything else a workflow sets does not reach it.)
+func webStepEnvRefused(where string, env map[string]string) error {
 	var bad []string
 	for k := range env {
-		if strings.HasPrefix(strings.ToUpper(k), "WFX_") {
+		u := strings.ToUpper(k)
+		if u == "PATH" || u == "BROWSER" || u == "HOME" || u == "TMPDIR" || u == "IFS" || u == "SHELL" ||
+			strings.HasPrefix(u, "PYTHON") || strings.HasPrefix(u, "PERL") || strings.HasPrefix(u, "RUBY") || strings.HasPrefix(u, "GIT_") ||
+			strings.HasPrefix(u, "SSL_CERT_") || strings.HasPrefix(u, "NODE_") || strings.HasPrefix(u, "CHROME_AGENT_") || strings.HasPrefix(u, "CURL_") ||
+			strings.HasSuffix(u, "_PROXY") {
 			bad = append(bad, k)
 		}
 	}
@@ -1550,7 +1585,7 @@ func reservedEnv(where string, env map[string]string) error {
 		return nil
 	}
 	sort.Strings(bad)
-	return fmt.Errorf("%s: env sets %s; WFX_* variables are provided by the platform or the env store (wfx env), never by a workflow", where, strings.Join(bad, ", "))
+	return fmt.Errorf("%s: a web step may not set %s in its env: these change which program the step runs or where it connects", where, strings.Join(bad, ", "))
 }
 
 // writeOnWorker is the refusal of a write call placed on a worker.

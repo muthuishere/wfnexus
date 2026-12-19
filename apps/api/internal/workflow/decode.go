@@ -1,7 +1,10 @@
 package workflow
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"strings"
 )
 
@@ -24,7 +27,10 @@ import (
 // So: accept both, everywhere. Keys are normalised to the API dialect and
 // decoded once. Nothing has to know which dialect its caller used.
 
-// DecodeDefinition reads a definition in either dialect.
+// DecodeDefinition reads a definition in either dialect and REFUSES a key the
+// definition does not have, naming it. `runs-on` is the file's spelling of
+// `runsOn`; it used to be dropped without a word and the workflow ran on the
+// default label instead of the one it named.
 func DecodeDefinition(raw []byte) (*Definition, error) {
 	var loose map[string]any
 	if err := json.Unmarshal(raw, &loose); err != nil {
@@ -35,10 +41,79 @@ func DecodeDefinition(raw []byte) (*Definition, error) {
 		return nil, err
 	}
 	var def Definition
-	if err := json.Unmarshal(normalised, &def); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(normalised))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&def); err != nil {
+		if key, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+			key = strings.Trim(key, `"`)
+			return nil, unknownKeyError(originalKey(loose, key))
+		}
 		return nil, err
 	}
 	return &def, nil
+}
+
+// unknownKeyError names the key and, when the key is a file-dialect spelling of
+// a field (`runs-on` for `runsOn`), the field it was meant to be.
+func unknownKeyError(key string) error {
+	if want := camel(strings.ReplaceAll(key, "-", "_")); want != key && jsonFieldNames()[want] {
+		return fmt.Errorf("unknown key %q: the API field is %q", key, want)
+	}
+	return fmt.Errorf("unknown key %q: not a field of a workflow definition", key)
+}
+
+// originalKey is the key as the caller wrote it: camelKeys has already turned
+// `foo_bar` into `fooBar`, and the error should name what is in their file.
+func originalKey(v any, key string) string {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if camel(k) == key {
+				return k
+			}
+			if got := originalKey(val, key); got != key {
+				return got
+			}
+		}
+	case []any:
+		for _, item := range t {
+			if got := originalKey(item, key); got != key {
+				return got
+			}
+		}
+	}
+	return key
+}
+
+var jsonNames map[string]bool
+
+// jsonFieldNames is every JSON field name a definition, step or job can carry.
+func jsonFieldNames() map[string]bool {
+	if jsonNames != nil {
+		return jsonNames
+	}
+	names := map[string]bool{}
+	seen := map[reflect.Type]bool{}
+	var walk func(t reflect.Type)
+	walk = func(t reflect.Type) {
+		for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map {
+			t = t.Elem()
+		}
+		if t.Kind() != reflect.Struct || seen[t] {
+			return
+		}
+		seen[t] = true
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if name := strings.Split(f.Tag.Get("json"), ",")[0]; name != "" && name != "-" {
+				names[name] = true
+			}
+			walk(f.Type)
+		}
+	}
+	walk(reflect.TypeOf(Definition{}))
+	jsonNames = names
+	return names
 }
 
 // camelKeys rewrites snake_case keys to camelCase, leaving everything else

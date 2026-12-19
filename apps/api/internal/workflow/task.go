@@ -81,6 +81,12 @@ type Override struct {
 
 // LoadTasks reads every task file in dir. Absent dir ⇒ no tasks.
 func LoadTasks(dir string) (map[string]*Task, error) {
+	return loadTasksLinks(dir, followLinks)
+}
+
+// loadTasksLinks is LoadTasks under a symlink rule (links.go). A task file the
+// rule refuses fails the load of the directory, as an unreadable one does.
+func loadTasksLinks(dir string, rule linkRule) (map[string]*Task, error) {
 	out := map[string]*Task{}
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -95,6 +101,9 @@ func LoadTasks(dir string) (map[string]*Task, error) {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
+		if err := rule.check(p); err != nil {
+			return nil, err
+		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			return nil, err

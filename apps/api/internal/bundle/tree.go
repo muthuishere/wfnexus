@@ -28,6 +28,11 @@ func TreeDir(name, version string) string { return path.Join(VersionsDir, name, 
 // the bytes came from a tar, an upload or a git checkout.
 func FromTree(dir string) (*Bundle, error) {
 	b := &Bundle{Files: map[string][]byte{}}
+	// A checkout is a tenant's data: a symlink in it must not make the server
+	// read a file outside the tree.
+	if fi, err := os.Lstat(filepath.Join(dir, ManifestPath)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("bundle: %s is a symbolic link", ManifestPath)
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, ManifestPath))
 	if err != nil {
 		return nil, fmt.Errorf("bundle: %s: %w", ManifestPath, err)
@@ -41,6 +46,9 @@ func FromTree(dir string) (*Bundle, error) {
 		}
 		if d.IsDir() {
 			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("bundle: %s is a symbolic link: a bundle carries files, not links", filepath.ToSlash(strings.TrimPrefix(p, dir+string(filepath.Separator))))
 		}
 		rel, err := filepath.Rel(dir, p)
 		if err != nil {

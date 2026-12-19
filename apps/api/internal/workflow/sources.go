@@ -39,6 +39,11 @@ type Source struct {
 	Repo string `json:"repo,omitempty"`
 	// URL is where the repository came from, when it was cloned.
 	URL string `json:"url,omitempty"`
+	// Links is what the loader does with a symlink in this source (links.go).
+	// The zero value follows one only inside Dir; the platform's own "local"
+	// source is the operator's and follows them all. Never persisted: it is
+	// decided at each load.
+	Links LinkPolicy `json:"-"`
 }
 
 // RepoSource describes a checked-out repository as a workflow source. It does
@@ -75,10 +80,10 @@ func LoadSources(sources []Source, cat Catalog, opts ...LoadOption) (map[string]
 		if src.Repo != "" {
 			tasksDir = filepath.Join(src.Repo, filepath.FromSlash(RepoTaskDir))
 		}
-		if g.tasks, g.err = LoadTasks(tasksDir); g.err != nil {
+		if g.tasks, g.err = loadTasksIn(tasksDir, src); g.err != nil {
 			continue
 		}
-		g.defs, g.broken, g.err = parseDirIfPresent(src.Dir)
+		g.defs, g.broken, g.err = parseDirIfPresent(src)
 	}
 	newExpander(groups, newLoadOptions(opts)).run(cat)
 
@@ -146,7 +151,7 @@ func LoadSources(sources []Source, cat Catalog, opts ...LoadOption) (map[string]
 // returned in the skips) instead of failing the whole directory. Boot uses it,
 // so one bad file never stops the server. LoadDir stays strict for `save`.
 func LoadLocal(dir string, cat Catalog, opts ...LoadOption) (map[string]*Definition, []Skip, error) {
-	return LoadSources([]Source{{Name: "local", Dir: dir}}, cat, opts...)
+	return LoadSources([]Source{{Name: "local", Dir: dir, Links: LinksFollow}}, cat, opts...)
 }
 
 // Skip is a source, or a workflow within one, that did not load.
@@ -161,14 +166,33 @@ type Skip struct {
 
 // parseDirIfPresent treats an absent directory as empty. A repository without
 // workflows is the normal case, not an error.
-func parseDirIfPresent(dir string) ([]*Definition, []Broken, error) {
-	if dir == "" {
+func parseDirIfPresent(src Source) ([]*Definition, []Broken, error) {
+	if src.Dir == "" {
 		return nil, nil, nil
+	}
+	if _, err := os.Stat(src.Dir); os.IsNotExist(err) {
+		return nil, nil, nil
+	}
+	rule, err := src.Links.rule(src.Dir, src.Repo)
+	if err != nil {
+		return nil, nil, err
+	}
+	return parseDirLinks(src.Dir, rule)
+}
+
+// loadTasksIn reads the reusable tasks of a source under its link policy.
+func loadTasksIn(dir string, src Source) (map[string]*Task, error) {
+	if dir == "" {
+		return LoadTasks(dir)
 	}
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		return nil, nil, nil
+		return map[string]*Task{}, nil
 	}
-	return parseDir(dir)
+	rule, err := src.Links.rule(dir, src.Repo)
+	if err != nil {
+		return nil, err
+	}
+	return loadTasksLinks(dir, rule)
 }
 
 // SortedSources returns sources in a stable order for display.
