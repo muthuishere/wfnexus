@@ -102,6 +102,10 @@ guardrails:
     reason: "one plain commit per approved removal, staged with git add -u, never pushed"
 ```
 
+On `bash`, `args_contain` is matched against the parsed command line on word boundaries, an
+`arg:X` needle looks inside code given to an interpreter, and a command that cannot be judged is
+refused. See [Author, check and ship a workflow](/wfnexus/authoring/#bash-guardrails).
+
 ## Order: a list, or a graph
 
 Steps run in order by default. If any step declares `needs`, the workflow becomes a DAG, and

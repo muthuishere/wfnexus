@@ -236,7 +236,10 @@ func usage() {
   wfx login --approve <code>       approve a sign-in code shown elsewhere (e.g. the web UI)
   wfx logout [--url <host>]        revoke this host's token and forget it locally
   wfx projects create <name> | use <name>  start a project / remember one for workflow push and publish
-  wfx workflow new <name> [--template t | --from "what it should do"] | validate <file> | dry-run <file> [-i k=v] | push <file>  author a workflow
+  wfx workflow new <name> [--template t | --from "what it should do"]  write a draft: a skeleton, a template, or the closest template to a sentence
+  wfx workflow validate <file>     check a draft; writes nothing
+  wfx workflow dry-run <file> [-i k=v]  would the draft run here? nothing is saved, no model is called
+  wfx workflow push <file> [--project p]  install the file (default: the project chosen by wfx projects use)
   wfx workflow publish <file> [--schedule "every weekday 9am"] [-i k=v] [--project p] [--json]  dry-run gate, install, schedule, verify
   wfx approvals [list] | approve|reject|answer <run-id>  what waits on you, and your reply
   wfx results <run-id> [--step s] [--artifact name] [--json]  what a run produced

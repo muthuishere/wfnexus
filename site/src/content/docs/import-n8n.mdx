@@ -17,9 +17,9 @@ wfx import n8n daily-report.n8n.json --apply          # convert, then send it to
 ```
 
 The full form is
-`wfx import n8n <file.json|-> [--name <workflow-name>] [--out <file.yaml>|-] [--apply] [--json] [--force]`.
+`wfx import n8n <file.json|-> [--name <workflow-name>] [--out <file.yaml>|-] [--apply [--project p]] [--json] [--force]`.
 The conversion runs locally. `--apply` sends the result to the signed-in server like `wfx apply`,
-`--json` prints the result as JSON, and `--force` overwrites an existing file. Warnings go to
+`--json` prints the result as JSON, and `--force` overwrites an existing file. `--project p` names the project and only applies with `--apply`. `-o` is short for `--out`. Warnings go to
 stderr, so `--out -` gives clean YAML on stdout.
 
 A sample export to try it on is in the repository at
@@ -34,7 +34,7 @@ before that last step.
 ## Over the API
 
 ```bash
-curl -sS -X POST "$WFX_SERVER/api/workflows/import/n8n?name=daily-report" \
+curl -sS -X POST "$WFX_API/api/workflows/import/n8n?name=daily-report" \
   -H "Authorization: Bearer $WFX_TOKEN" \
   -H "Content-Type: application/json" \
   --data-binary @daily-report.n8n.json

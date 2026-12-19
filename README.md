@@ -374,6 +374,31 @@ Three binaries — `wfx-server`, `wfx`, `wfx-runner` — for linux, windows and 
 arm64. CI does exactly this on a tag and attaches the result to a GitHub Release; there is no
 separate release tool to learn.
 
+## Author, check and ship a workflow
+
+```bash
+wfx projects create shop && wfx projects use shop
+wfx workflow new daily-report --from "summarise open issues every morning"   # or --template t
+wfx workflow validate daily-report.yaml
+wfx lint daily-report.yaml                 # offline; a workflow needs at least five real steps
+wfx workflow dry-run daily-report.yaml
+wfx workflow publish daily-report.yaml --schedule "every weekday 9am"
+wfx approvals                              # runs waiting on you
+wfx results <run-id>                       # what a run produced
+```
+
+`publish` installs nothing unless the dry run passes. `wfx workflow push <file>` installs
+without the schedule. The web UI has the same path on a project's **New workflow** page, in
+three steps. The loader refuses keys it does not know and skips symlinks that leave a source.
+
+`wfx import n8n <file.json>` converts an n8n export into a workflow file; see
+[docs/import-n8n.md](docs/import-n8n.md). `wfx worker stop` stops this machine's runner by the
+pid it recorded in `runner.pid` and removes it from the pool.
+
+Bash guardrails match `args_contain` against the parsed command line on word boundaries, take
+`arg:X` needles for code given to an interpreter, and refuse a command they cannot judge. See
+[the field reference](skills/workflow-author/references/reference.md#guardrails).
+
 ## The dry run, which costs nothing
 
 `wfx dryrun <workflow>` answers "would this run **here**" without a model call, a clone, or a write.

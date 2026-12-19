@@ -115,6 +115,12 @@ for (const c of commands) {
 
 const envVars = new Set();
 for (const m of execFileSync('grep', ['-rhoE', '--include=*.go', '--exclude=*_test.go', 'WFX_[A-Z_]+', R('apps/api')], { encoding: 'utf8' }).matchAll(/WFX_[A-Z_]+/g)) envVars.add(m[0]);
+// A template names the env-store keys its module reads (`service_url_env: WFX_X`); the engine
+// reads them by that name at run time, so the template's own declaration is the source.
+for (const d of fs.readdirSync(R('templates'))) {
+	const f = R(`templates/${d}/workflow.yaml`);
+	if (fs.existsSync(f)) for (const m of fs.readFileSync(f, 'utf8').matchAll(/^\s*[a-z_]+_env:\s*(WFX_[A-Z_]+)\s*$/gm)) envVars.add(m[1]);
+}
 // The install scripts read their own WFX_* variables (WFX_SKILLS, WFX_BIN, ...).
 for (const f of ['install.sh', 'install.cmd']) for (const m of fs.readFileSync(R(f), 'utf8').matchAll(/WFX_[A-Z_]+/g)) envVars.add(m[0]);
 

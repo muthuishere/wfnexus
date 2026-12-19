@@ -201,6 +201,7 @@ actually go wrong. So run it once, cheaply, before anyone else does:
 wfx lint my-workflow.yaml                  # at least five real steps, no padding
 wfx dryrun my-workflow                     # free: structure, budgets, env names, PATH
 wfx apply my-workflow.yaml                 # install it
+wfx workflow publish my-workflow.yaml --schedule "every weekday 9am"   # or: dry-run gate, install, schedule, verify in one
 wfx run my-workflow -i key=value -f        # a real run, following the log
 ```
 

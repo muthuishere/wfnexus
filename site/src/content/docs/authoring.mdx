@@ -1,0 +1,115 @@
+---
+title: Author, check and ship a workflow
+description: The wfx verbs that take a workflow from a sentence to a scheduled run, the lint rules, the bash guardrails, and how a worker is stopped.
+---
+
+One path takes a workflow from an idea to a run: pick a project, write a draft, check it, ship
+it, answer what a run waits on, read what it made. Every verb here takes `--json`.
+
+## Pick a project
+
+```bash
+wfx projects create shop        # start a project
+wfx projects use shop           # remember it for push and publish
+```
+
+`wfx projects use` asks the server whether the project exists and is visible to you. The choice
+is kept per host. `--project p` on a later command overrides it.
+
+## Write a draft
+
+```bash
+wfx workflow new daily-report                              # a runnable skeleton
+wfx workflow new daily-report --template morning-brief     # start from a template
+wfx workflow new daily-report --from "send me a summary of open issues every morning"
+```
+
+`wfx workflow new` writes `<name>.yaml` and never overwrites a file that is already there.
+`--from` picks the closest template by the words it shares with your sentence. No model is
+called, so the same sentence always picks the same template. `wfx templates` lists them.
+
+## Check it
+
+```bash
+wfx workflow validate daily-report.yaml          # the loader's checks; writes nothing
+wfx lint daily-report.yaml                       # the same checks, offline, plus the size rule
+wfx workflow dry-run daily-report.yaml -i k=v    # would it run here? nothing is saved, no model is called
+```
+
+`wfx lint [path...]` takes files, workflow bundles or directories. It runs nothing and reaches
+no server. It fails a workflow that:
+
+- does not pass the loader's validation,
+- has fewer than five real steps (`requires >= 5 real steps`),
+- uses a name another file in the same run already declared.
+
+The loader is strict. A key it does not know is refused, so a misspelt `guardrail:` fails
+instead of being ignored. A symlink that leaves the directory a source was loaded from is
+skipped.
+
+## Ship it
+
+```bash
+wfx workflow push daily-report.yaml                                    # install the file
+wfx workflow publish daily-report.yaml --schedule "every weekday 9am"   # gate, install, schedule, verify
+```
+
+`publish` validates, dry-runs, installs, schedules and verifies in one command. Nothing is
+installed unless the dry run says the workflow would run. `--schedule` takes a phrase such as
+`every weekday 9am`, `daily at 18:30`, `every monday 9:30`, `every hour`, `every 15 minutes`,
+`monthly on the 1st`, or a five-field cron expression. Times are UTC.
+
+## Answer a run, read its results
+
+```bash
+wfx approvals                        # runs waiting on you
+wfx approvals approve <run-id>       # also: reject, answer
+wfx results <run-id>                 # each step's output, then its artifacts
+wfx results <run-id> --step s --artifact report.md
+```
+
+## In the web UI
+
+A project's **New workflow** page does the same in three steps: start from a sentence or a
+template, review the draft and its dry run, then publish with an optional schedule.
+
+## Bash guardrails
+
+A `guardrails` entry with `deny: bash` and `args_contain` is judged against the parsed command
+line, not the raw text, and it matches on word boundaries.
+
+```yaml
+guardrails:
+  - deny: bash
+    args_contain: ["git push", "arg:socket"]
+    reason: "this step does not publish or open sockets"
+```
+
+- `"git push"` is the command `git` with the subcommand `push`. `git -C . push`,
+  `FOO=1 git push`, `env git push` and `sh -c 'git push'` are all caught. `git pushing` passes.
+- `"arg:X"` matches `X` inside the code handed to an interpreter (`python -c`, `node -e`, a
+  heredoc fed to one). `grep socket .` passes. A needle that starts with `/`, such as
+  `arg:/dev/tcp`, is a path and matches any word or redirection.
+- A command that cannot be judged is refused: a command whose name is only known at run time
+  (`$cmd`, `$(...)`, `eval`), or text that does not parse. The agent is told why and can write
+  the command plainly.
+
+This is best effort and not a sandbox. Isolation at the OS level is what holds.
+
+## Remote sources
+
+A workflow or skill fetched from a git remote passes three checks. A fetch guard, when the
+server sets one, is asked before git touches the remote and can refuse the address. A bundle is
+not installed when its skills are refused by the skill guard. A ref that looks like an option
+(it starts with `-`) is refused and nothing is run.
+
+## Stop a worker
+
+```bash
+wfx worker stop            # on the worker machine
+```
+
+`wfx worker stop [id|name]` stops this machine's runner and removes the worker from the pool.
+The runner writes its own pid to `runner.pid` in its home directory when it starts. The command
+signals that pid only after checking it is still a `wfx-runner`. It never matches a process by
+name, and every step is safe to repeat.

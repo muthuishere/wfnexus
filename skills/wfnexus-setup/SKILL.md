@@ -85,6 +85,7 @@ A paid model instead: `docker compose exec wfx-server opencode auth login`.
 
 ```sh
 wfx templates                        # the shipped templates are there
+wfx workflow new my-first --template <name>   # a draft of your own; then wfx workflow publish my-first.yaml
 wfx run <a workflow> -f              # a real run, streamed
 ```
 
