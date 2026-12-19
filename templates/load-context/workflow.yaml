@@ -1,7 +1,7 @@
 # load-context — a shared building block, EMBEDDED (not started) by handlers.
 #
-# frontdesk pulls this in with `uses: [{use: load-context, as: ctx}]`: its step
-# becomes `ctx.gather` inside the caller's own run, sharing its workspace and
+# frontdesk pulls this in with `uses: [{use: load-context, as: ctx}]`: its steps
+# become `ctx.intake` … `ctx.verify` inside the caller's own run, sharing its workspace and
 # input. Embed when the steps are part of the caller's job; start (`start:`)
 # when the work is a job of its own.
 #
@@ -46,7 +46,53 @@ outputs:
     description: the file named by `out`, holding the conversation context.
 
 steps:
+  - id: intake
+    name: Validate the incoming event envelope
+    run: |
+      cat > input.json <<WFX_INPUT_EOF
+      {{ .Input }}
+      WFX_INPUT_EOF
+      python3 - <<'PYTHON'
+      import json
+      i = json.load(open('input.json'))
+      assert isinstance(i, dict), 'event input must be an object'
+      assert isinstance(i.get('watch') or {}, dict), 'watch must be an object'
+      assert isinstance(i.get('messages') or [], list), 'messages must be an array'
+      print(json.dumps({'batched': bool(i.get('messages')), 'watch': (i.get('watch') or {}).get('name', '')}))
+      PYTHON
+
+  - id: normalize
+    needs: [intake]
+    name: Select and validate the message from a batch or single event
+    run: |
+      python3 - <<'PYTHON'
+      import json
+      i = json.load(open('input.json'))
+      m = i.get('message') or ((i.get('messages') or [{}])[-1])
+      assert isinstance(m, dict), 'message must be an object'
+      for key in ('text', 'chat', 'from', 'id'):
+          assert isinstance(m.get(key, ''), str), key + ' must be a string'
+      json.dump(m, open('message.json', 'w'))
+      print(json.dumps({'kind': m.get('kind') or 'message', 'has_media': bool(m.get('media'))}))
+      PYTHON
+
+  - id: policy
+    needs: [normalize]
+    name: Resolve and validate response policy and skill scope
+    run: |
+      WFX_POLICY="{{ .Inputs.default_policy }}" python3 - <<'PYTHON'
+      import json, os
+      w = json.load(open('input.json')).get('watch') or {}
+      policy = w.get('responsePolicy') or os.environ['WFX_POLICY']
+      assert policy in ('draft', 'approval', 'auto', 'none'), 'unknown response policy'
+      skills = w.get('skills') or []
+      assert isinstance(skills, list) and all(isinstance(s, str) for s in skills), 'skills must be a list of names'
+      json.dump({'policy': policy, 'skills': skills}, open('policy.json', 'w'))
+      print(json.dumps({'responsePolicy': policy, 'skill_count': len(skills)}))
+      PYTHON
+
   - id: gather
+    needs: [policy]
     name: Write the conversation context
     description: context.json for the caller's agent; the chat text stays data in a file, never part of a command.
     run: |
@@ -79,3 +125,18 @@ steps:
         exitCode: { type: integer }
         stdout:   { type: string }
         stderr:   { type: string }
+
+  - id: verify
+    needs: [gather]
+    name: Verify the context file matches the selected event and policy
+    run: |
+      WFX_OUT="{{ .Inputs.out }}" python3 - <<'PYTHON'
+      import json, os
+      ctx = json.load(open(os.environ['WFX_OUT']))
+      message = json.load(open('message.json'))
+      policy = json.load(open('policy.json'))
+      assert ctx['text'] == message.get('text', ''), 'message text changed during context preparation'
+      assert ctx['responsePolicy'] == policy['policy'], 'response policy changed'
+      assert ctx['skills'] == policy['skills'], 'skill scope changed'
+      print(json.dumps({'context': os.environ['WFX_OUT'], 'verified': True, 'responsePolicy': ctx['responsePolicy']}))
+      PYTHON

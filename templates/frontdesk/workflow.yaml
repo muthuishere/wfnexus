@@ -6,7 +6,7 @@
 # a manual run / MCP call with `question` (the answer is the run's output).
 # READ-ONLY: it starts, approves and changes nothing on the engine itself.
 #
-#   ctx.gather  (EMBEDDED from load-context with `uses:` — same run, same workspace)
+#   ctx.*       (EMBEDDED from load-context with `uses:`: intake, normalize, policy, gather, verify; same run, same workspace)
 #   engine      engine.json: workflows, recent runs, failures, waiting approvals (GET only)
 #   answer      one agent turn: reply from engine.json + this chat's memory + the instructions
 #   decide      confident → reply · "why did X fail" → retrospective · allowed workflow → hand off
@@ -84,7 +84,7 @@ steps:
   - id: engine
     name: Read the engine (GET only)
     description: engine.json — workflows, runs, failures, waits, plus every view wfx has (memory, workers, schedules, members, cost, hooks). Never writes.
-    needs: [ctx.gather]
+    needs: [ctx.verify]
     run: |
       cat > input.json <<WFX_INPUT_EOF
       {{ .Input }}
